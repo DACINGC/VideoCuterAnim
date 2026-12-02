@@ -121,3 +121,21 @@ def suppress_spill(
     cleared = out[:, :, 3] == 0
     out[cleared, :3] = 0
     return out
+
+
+def remove_green_pixels(rgba: np.ndarray, margin: int = 12, min_green: int = 30) -> np.ndarray:
+    """把仍然偏绿的像素直接变成透明，清掉处理后留下的绿幕。"""
+    out = np.array(rgba, dtype=np.uint8, copy=True)
+    if out.size == 0 or out.shape[2] != 4:
+        return out
+    red = out[:, :, 0].astype(np.int16)
+    green = out[:, :, 1].astype(np.int16)
+    blue = out[:, :, 2].astype(np.int16)
+    mask = (
+        (out[:, :, 3] > 0)
+        & (green >= min_green)
+        & (green >= red + margin)
+        & (green >= blue + margin)
+    )
+    out[mask, :4] = 0
+    return out

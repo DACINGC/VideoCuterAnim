@@ -32,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="isnet-anime", help="AI 模型 id")
     p.add_argument("--padding", type=int, default=4)
     p.add_argument("--no-gif", action="store_true", help="不导出 GIF")
+    p.add_argument("--strip-green", action="store_true", help="去掉残留的绿色像素")
     return p
 
 
@@ -54,6 +55,7 @@ def run_export(args: argparse.Namespace) -> int:
         choke=2 if chroma else 1,
         feather=1,
         export_gif=not args.no_gif,
+        strip_green=args.strip_green,
     )
 
     def progress(cur: int, total: int, msg: str) -> None:

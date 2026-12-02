@@ -11,7 +11,12 @@ import cv2
 import numpy as np
 
 from app.core.ai_matte import DEFAULT_MODEL, ai_matte
-from app.core.chroma import chroma_matte, estimate_key_color, suppress_spill
+from app.core.chroma import (
+    chroma_matte,
+    estimate_key_color,
+    remove_green_pixels,
+    suppress_spill,
+)
 from app.core.export import export_sequence
 from app.core.frames import (
     AlignMode,
@@ -52,6 +57,7 @@ class Settings:
     despeckle: int = 1
     spill_strength: int = 80
     choke: int = 1
+    strip_green: bool = False
     manual_key: bool = False
     export_gif: bool = True
     max_frames: int = 0
@@ -79,7 +85,10 @@ def matte_frame(bgr: np.ndarray, settings: Settings) -> tuple[np.ndarray, tuple[
         rgba = ai_matte(cropped, settings.ai_model)
     rgba = suppress_spill(rgba, key, settings.spill_strength, settings.choke)
     rgba = feather_alpha(rgba, settings.feather)
-    return clean_alpha(rgba, settings.min_alpha, settings.despeckle), key
+    rgba = clean_alpha(rgba, settings.min_alpha, settings.despeckle)
+    if settings.strip_green:
+        rgba = remove_green_pixels(rgba)
+    return rgba, key
 
 
 def compose_frames(
@@ -103,6 +112,8 @@ def compose_frames(
                 settings.hard_alpha,
             )
             canvas = suppress_spill(canvas, key, settings.spill_strength, 0)
+        if settings.strip_green:
+            canvas = remove_green_pixels(canvas)
         placed.append(canvas)
     return placed
 
@@ -134,6 +145,8 @@ def process_single(
         pix = suppress_spill(pix, key, settings.spill_strength, 0)
     else:
         pix = placed
+    if settings.strip_green:
+        pix = remove_green_pixels(pix)
     return rgba, placed, pix
 
 

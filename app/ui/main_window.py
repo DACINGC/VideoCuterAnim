@@ -609,6 +609,9 @@ class MainWindow(QMainWindow):
         edge_form.addRow("去溢色", self._spin_row(self.spill, self.spill_degree))
         edge_form.addRow("边缘收缩", self._spin_row(self.choke, self.choke_degree))
         mf.addLayout(edge_form)
+        self.strip_green = QCheckBox("去除残留绿色")
+        self.strip_green.setToolTip("勾选后，把画面里仍偏绿的像素变成透明。角色身上的绿色也会一起去掉。")
+        mf.addWidget(self.strip_green)
         v.addWidget(self.matte_g)
 
         crop_g = QGroupBox("裁切与对齐")
@@ -699,6 +702,7 @@ class MainWindow(QMainWindow):
             self.feather,
             self.spill,
             self.choke,
+            self.strip_green,
             self.manual_key,
             self.align,
             self.padding,
@@ -835,6 +839,7 @@ class MainWindow(QMainWindow):
             }.get(name, {})
         )
         self.manual_key.setChecked(False)
+        self.strip_green.setChecked(False)
         self.hard_alpha.setChecked(True)
         if spec["mode"] == "chroma":
             self.btn_chroma.setChecked(True)
@@ -1019,6 +1024,7 @@ class MainWindow(QMainWindow):
             feather=self.feather.value(),
             spill_strength=self.spill.value(),
             choke=self.choke.value(),
+            strip_green=self.strip_green.isChecked(),
             manual_key=self.manual_key.isChecked(),
             ai_model=str(self.model_combo.currentData() or "isnet-anime"),
             target_fps=float(self.fps.value()),
@@ -1046,6 +1052,7 @@ class MainWindow(QMainWindow):
             settings.feather,
             settings.spill_strength,
             settings.choke,
+            settings.strip_green,
             settings.ai_model,
             settings.crop_rect,
             settings.align,
@@ -1146,6 +1153,7 @@ class MainWindow(QMainWindow):
             settings.feather,
             settings.spill_strength,
             settings.choke,
+            settings.strip_green,
             settings.ai_model,
             settings.crop_rect,
             settings.align,
