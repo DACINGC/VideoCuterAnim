@@ -25,12 +25,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--align",
         choices=["bottom_center", "center", "keep_position"],
-        default="bottom_center",
+        default="keep_position",
     )
     p.add_argument("--max-frames", type=int, default=0)
     p.add_argument("--chroma", default="00b140", type=str, help="色键背景 RRGGBB")
     p.add_argument("--model", default="isnet-anime", help="AI 模型 id")
     p.add_argument("--padding", type=int, default=4)
+    p.add_argument("--no-gif", action="store_true", help="不导出 GIF")
     return p
 
 
@@ -52,6 +53,7 @@ def run_export(args: argparse.Namespace) -> int:
         spill_strength=85 if chroma else 80,
         choke=2 if chroma else 1,
         feather=1,
+        export_gif=not args.no_gif,
     )
 
     def progress(cur: int, total: int, msg: str) -> None:

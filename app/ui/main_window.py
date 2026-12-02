@@ -45,7 +45,13 @@ from PySide6.QtWidgets import (
 
 from app.core.ai_matte import MODELS, download_state, model_ready, model_spec
 from app.core.frames import BBox, composite_checker, magnify_pixels
-from app.core.pipeline import Settings, export_video, process_single, render_preview
+from app.core.pipeline import (
+    Settings,
+    export_video,
+    measure_layout,
+    process_single,
+    render_preview,
+)
 from app.core.reader import VideoSource
 
 VIDEO_FILTER = "视频 (*.mp4 *.mov *.avi *.mkv *.webm *.m4v);;所有文件 (*.*)"
@@ -295,19 +301,55 @@ class PreviewWorker(QThread):
         bgr: np.ndarray,
         settings: Settings,
         orig_rgb: np.ndarray,
+        layout: tuple | None = None,
     ) -> None:
         super().__init__()
         self.gen = gen
         self.bgr = bgr
         self.settings = settings
         self.orig_rgb = orig_rgb
+        self.layout = layout
 
     def run(self) -> None:
         try:
-            matted, _placed, pix = process_single(self.bgr, self.settings)
+            if self.layout:
+                canvas_wh, union = self.layout
+                matted, _placed, pix = process_single(
+                    self.bgr, self.settings, canvas_wh, union
+                )
+            else:
+                matted, _placed, pix = process_single(self.bgr, self.settings)
             self.ready.emit(self.gen, self.orig_rgb, matted, pix)
         except Exception as exc:
             self.failed.emit(self.gen, str(exc))
+
+
+class LayoutWorker(QThread):
+    ready = Signal(object, object, object)
+    failed = Signal(str)
+
+    def __init__(self, video_path: str, settings: Settings, key: tuple) -> None:
+        super().__init__()
+        self.video_path = video_path
+        self.settings = settings
+        self.key = key
+        self._cancel = Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        try:
+            canvas_wh, union = measure_layout(
+                self.video_path, self.settings, cancel=self._cancel
+            )
+            if self._cancel.is_set():
+                return
+            self.ready.emit(self.key, canvas_wh, union)
+        except InterruptedError:
+            return
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class PlaybackWorker(QThread):
@@ -363,6 +405,9 @@ class MainWindow(QMainWindow):
         self._playing = False
         self._preparing = False
         self._prep: PlaybackWorker | None = None
+        self._layout: tuple | None = None
+        self._layout_key: tuple | None = None
+        self._layout_worker: LayoutWorker | None = None
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -584,9 +629,13 @@ class MainWindow(QMainWindow):
         crop_row.addWidget(clear_crop)
         cf.addRow(crop_row)
         self.align = QComboBox()
+        self.align.addItem("保持原位", "keep_position")
         self.align.addItem("底边居中", "bottom_center")
         self.align.addItem("居中", "center")
-        self.align.addItem("保持原位", "keep_position")
+        self.align.setToolTip(
+            "保持原位：全片共用同一块裁切，角色停在原片里的位置。\n"
+            "底边居中和居中会按每一帧的轮廓重新摆放，原地动作会看起来在前后移动。"
+        )
         cf.addRow("对齐", self.align)
         self.padding = QSpinBox()
         self.padding.setRange(0, 64)
@@ -624,6 +673,10 @@ class MainWindow(QMainWindow):
         dir_row.addWidget(self.out_dir)
         dir_row.addWidget(browse)
         ef.addLayout(dir_row)
+        self.export_gif = QCheckBox("同时导出 GIF")
+        self.export_gif.setChecked(True)
+        self.export_gif.setToolTip("和序列帧放在同一目录，文件名为 preview.gif，按抽帧 FPS 循环播放")
+        ef.addWidget(self.export_gif)
         self.export_btn = QPushButton("一键导出")
         self.export_btn.setObjectName("exportBtn")
         self.export_btn.clicked.connect(self._start_export)
@@ -776,7 +829,6 @@ class MainWindow(QMainWindow):
                     "model": "u2net_human_seg",
                     "spill": 40,
                     "choke": 0,
-                    "align": 1,
                     "pixel": False,
                 },
                 "chroma": {"mode": "chroma", "spill": 85, "choke": 2},
@@ -913,6 +965,10 @@ class MainWindow(QMainWindow):
         self._cancel_prepare()
         self._clip = None
         self._clip_key = None
+        self._layout = None
+        self._layout_key = None
+        if self._layout_worker and self._layout_worker.isRunning():
+            self._layout_worker.cancel()
         try:
             if self._video:
                 self._video.close()
@@ -973,6 +1029,7 @@ class MainWindow(QMainWindow):
             target_height=self.target_h.value(),
             palette_colors=self.colors.value(),
             hard_alpha=self.hard_alpha.isChecked(),
+            export_gif=self.export_gif.isChecked(),
         )
 
     def _settings_key(self) -> tuple:
@@ -1031,38 +1088,127 @@ class MainWindow(QMainWindow):
             self._status(f"读帧失败：{exc}")
             return
         orig = bgr[:, :, ::-1].copy()
+        self.view_orig.set_image(orig)
+        self.view_orig.set_crop_rect(self._crop if self.crop_chk.isChecked() else None)
         settings = self.collect_settings()
         self._preview_gen += 1
         gen = self._preview_gen
+        layout = self._shared_layout()
         if settings.matte_mode == "chroma":
             try:
-                matted, _placed, pix = process_single(bgr, settings)
-                self._show_preview(orig, matted, pix)
+                self._show_frame_preview(orig, bgr, settings, layout)
             except Exception as exc:
                 self._status(str(exc))
+                return
+            if layout is None and not self._full_pass_running():
+                self._ensure_layout()
             return
         if self._preview and self._preview.isRunning():
             return
         if not model_ready(settings.ai_model):
             spec = model_spec(settings.ai_model)
             text = f"正在下载 {spec.label.split('·')[0].strip()}（约 {spec.size_mb} MB）…"
-            self.view_matte.set_placeholder(text)
-            self.view_pix.set_placeholder(text)
+            self._set_wait_text(text)
             self._status(text)
             self.progress.setValue(0)
-        else:
-            self.view_matte.set_placeholder("AI 抠像中…")
-            self.view_pix.set_placeholder("AI 抠像中…")
-        self._preview = PreviewWorker(gen, bgr, settings, orig)
+        elif self.view_matte._rgb is None:
+            self._set_wait_text("AI 抠像中…")
+        self._preview = PreviewWorker(gen, bgr, settings, orig, layout)
         self._preview.ready.connect(self._on_preview_ready)
         self._preview.failed.connect(self._on_preview_failed)
         self._preview.start()
+
+    def _show_frame_preview(
+        self,
+        orig: np.ndarray,
+        bgr: np.ndarray,
+        settings: Settings,
+        layout: tuple | None,
+    ) -> None:
+        if layout is None:
+            matted, _placed, pix = process_single(bgr, settings)
+        else:
+            canvas_wh, union = layout
+            matted, _placed, pix = process_single(bgr, settings, canvas_wh, union)
+        self._show_preview(orig, matted, pix)
+
+    def _layout_key(self) -> tuple:
+        settings = self.collect_settings()
+        return (
+            self._video.path if self._video else "",
+            tuple(self._indices),
+            settings.matte_mode,
+            settings.chroma_color,
+            settings.manual_key,
+            settings.hue_tol,
+            settings.sat_tol,
+            settings.val_tol,
+            settings.feather,
+            settings.spill_strength,
+            settings.choke,
+            settings.ai_model,
+            settings.crop_rect,
+            settings.align,
+            settings.padding,
+            settings.min_alpha,
+            settings.despeckle,
+        )
+
+    def _shared_layout(self) -> tuple | None:
+        if self._video and self._layout and self._layout_key == self._layout_key():
+            return self._layout
+        return None
+
+    def _set_wait_text(self, text: str) -> None:
+        if self.view_matte._rgb is None:
+            self.view_matte.set_placeholder(text)
+        if self.view_pix._rgb is None:
+            self.view_pix.set_placeholder(text)
+
+    def _full_pass_running(self) -> bool:
+        preparing = self._preparing or bool(self._prep and self._prep.isRunning())
+        exporting = bool(self._export and self._export.isRunning())
+        return preparing or exporting
+
+    def _ensure_layout(self) -> None:
+        if not self._video:
+            return
+        key = self._layout_key()
+        if self._layout_key == key and self._layout:
+            return
+        if (
+            self._layout_worker
+            and self._layout_worker.isRunning()
+            and self._layout_worker.key == key
+        ):
+            return
+        if self._layout_worker and self._layout_worker.isRunning():
+            self._layout_worker.cancel()
+        self._status("正在计算全片共用的裁切框")
+        self._layout_worker = LayoutWorker(self._video.path, self.collect_settings(), key)
+        self._layout_worker.ready.connect(self._on_layout_ready)
+        self._layout_worker.failed.connect(self._on_layout_failed)
+        self._layout_worker.start()
+
+    def _on_layout_ready(self, key: object, canvas_wh: object, union: object) -> None:
+        if key != self._layout_key():
+            return
+        self._layout_key = key if isinstance(key, tuple) else None
+        self._layout = (canvas_wh, union)  # type: ignore[assignment]
+        self._status("已按全片统一裁切")
+        self._schedule_preview()
+
+    def _on_layout_failed(self, message: str) -> None:
+        self.view_pix.set_placeholder(message)
+        self._status(message)
 
     def _on_preview_ready(self, gen: int, orig, matted, pix) -> None:  # noqa: ANN001
         if gen != self._preview_gen:
             self._timer.start(40)
             return
         self._show_preview(orig, matted, pix)
+        if self._shared_layout() is None and not self._full_pass_running():
+            self._ensure_layout()
 
     def _on_preview_failed(self, gen: int, message: str) -> None:
         if gen != self._preview_gen:
@@ -1099,6 +1245,8 @@ class MainWindow(QMainWindow):
             return
         self._set_playing(False)
         self._cancel_prepare()
+        if self._layout_worker and self._layout_worker.isRunning():
+            self._layout_worker.cancel()
         out = self.out_dir.text().strip()
         if not out:
             QMessageBox.information(self, "提示", "请选择导出目录")
@@ -1163,6 +1311,8 @@ class MainWindow(QMainWindow):
         self._start_prepare(key)
 
     def _start_prepare(self, key: tuple) -> None:
+        if self._layout_worker and self._layout_worker.isRunning():
+            self._layout_worker.cancel()
         self._preparing = True
         self._prep_key = key
         self.play_btn.setText("停止")
@@ -1265,6 +1415,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
         self._set_playing(False)
+        if self._layout_worker and self._layout_worker.isRunning():
+            self._layout_worker.cancel()
+            self._layout_worker.wait(2000)
         if self._prep and self._prep.isRunning():
             self._prep.cancel()
             self._prep.wait(2000)

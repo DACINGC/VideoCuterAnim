@@ -18,11 +18,45 @@ def save_png(path: str | Path, rgba: np.ndarray) -> None:
     )
 
 
+def save_gif(path: str | Path, frames: list[np.ndarray], fps: float) -> None:
+    """把统一尺寸的 RGBA 帧写成循环播放、透明背景的 GIF。"""
+    if not frames:
+        raise ValueError("没有可导出的帧")
+    images = [_rgba_to_gif_frame(frame) for frame in frames]
+    duration = max(20, int(round(1000 / max(float(fps), 0.1))))
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    images[0].save(
+        path,
+        format="GIF",
+        save_all=True,
+        append_images=images[1:],
+        duration=duration,
+        loop=0,
+        disposal=2,
+        transparency=255,
+        optimize=False,
+    )
+
+
+def _rgba_to_gif_frame(rgba: np.ndarray) -> Image.Image:
+    image = Image.fromarray(np.ascontiguousarray(rgba), "RGBA")
+    alpha = image.getchannel("A")
+    # GIF 只有 1 位透明，半透明收成硬边。255 号调色板留给透明。
+    paletted = image.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=255)
+    transparent = Image.eval(alpha, lambda a: 255 if a < 128 else 0)
+    paletted.paste(255, transparent)
+    paletted.info["transparency"] = 255
+    paletted.info["disposal"] = 2
+    return paletted
+
+
 def export_sequence(
     frames: list[np.ndarray],
     out_dir: str | Path,
     stem: str,
     fps: float,
+    export_gif: bool = True,
 ) -> Path:
     root = Path(out_dir) / stem
     frames_dir = root / "frames"
@@ -36,6 +70,8 @@ def export_sequence(
         save_png(frames_dir / f"frame_{i:04d}.png", frame)
     sheet, cols, rows = pack_sheet(frames)
     save_png(root / "sheet.png", sheet)
+    if export_gif:
+        save_gif(root / "preview.gif", frames, fps)
     meta = {
         "image": "sheet.png",
         "frame_width": w,
@@ -45,6 +81,8 @@ def export_sequence(
         "rows": rows,
         "fps": float(fps),
     }
+    if export_gif:
+        meta["gif"] = "preview.gif"
     (root / "sheet.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )

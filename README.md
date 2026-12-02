@@ -26,8 +26,8 @@ python -m app.main
 ## 图形界面
 
 1. 把视频拖进窗口，或点击「打开视频」。支持 mp4、mov、avi、mkv、webm、m4v。
-2. 选一个预设，或自己调抠像、采样和像素化参数。
-3. 预览满意后点击「一键导出」。
+2. 选一个预设，或自己调抠像、采样和像素化参数。默认对齐是「保持原位」：全片共用同一块裁切，角色留在原片里的位置。
+3. 预览满意后点击「一键导出」。默认会同时写出 `preview.gif`。
 
 预设：
 
@@ -62,9 +62,10 @@ python -m app.main --export 你的视频.mp4 --no-pixelate --model u2net_human_s
 | `--height` | `128` | 像素化后的目标高度 |
 | `--colors` | `24` | 调色板颜色数 |
 | `--chroma` | `00b140` | 色键背景，RRGGBB |
-| `--align` | `bottom_center` | `bottom_center`、`center`、`keep_position` |
+| `--align` | `keep_position` | `keep_position`、`bottom_center`、`center` |
 | `--max-frames` | `0` | `0` 表示不限制帧数 |
 | `--no-pixelate` | 关闭 | 只抠像和对齐，不像素化 |
+| `--no-gif` | 关闭 | 不导出 GIF |
 
 ## 导出结果
 
@@ -76,14 +77,7 @@ output/<视频名>/
   frames/frame_0001.png
   sheet.png
   sheet.json
+  preview.gif
 ```
 
-`frames/` 是逐帧透明 PNG。`sheet.png` 是拼好的精灵表。`sheet.json` 记录帧宽高、帧数、行列数和 FPS，便于接到游戏引擎。
-
-## 不纳入仓库的内容
-
-源视频、导出的序列帧和下载的模型都留在本机，不提交：
-
-- `Video/`：本地视频素材
-- `output/`、`output_ai/`：导出的 PNG 和精灵表
-- `.models/`：AI 模型，单个文件约 4–220 MB，超过 GitHub 单文件限制
+`frames/` 是逐帧透明 PNG。`sheet.png` 是拼好的精灵表。`sheet.json` 记录帧宽高、帧数、行列数和 FPS，便于接到游戏引擎。`preview.gif` 按抽帧帧率循环播放，透明背景。

@@ -42,7 +42,7 @@ class Settings:
     ai_model: str = DEFAULT_MODEL
     target_fps: float = 12.0
     crop_rect: BBox | None = None
-    align: AlignMode = "bottom_center"
+    align: AlignMode = "keep_position"
     padding: int = 4
     pixelate: bool = True
     target_height: int = 128
@@ -53,6 +53,7 @@ class Settings:
     spill_strength: int = 80
     choke: int = 1
     manual_key: bool = False
+    export_gif: bool = True
     max_frames: int = 0
 
 
@@ -161,9 +162,13 @@ def export_video(
         total = max(1, len(indices) * 3)
         report(len(indices), total, "计算统一画布")
         placed = compose_frames(mattes, keys, settings)
-        report(len(indices) * 2, total, "写出 PNG")
+        report(len(indices) * 2, total, "写出 PNG 和 GIF" if settings.export_gif else "写出 PNG")
         root = export_sequence(
-            placed, out_dir, Path(source.path).stem, settings.target_fps
+            placed,
+            out_dir,
+            Path(source.path).stem,
+            settings.target_fps,
+            export_gif=settings.export_gif,
         )
         report(total, total, "完成")
         return root
@@ -203,6 +208,35 @@ def _read_mattes(
     if not mattes:
         raise RuntimeError("没有读到任何帧")
     return mattes, keys
+
+
+def measure_layout(
+    video_path: str | Path,
+    settings: Settings,
+    cancel: Event | None = None,
+    progress: ProgressFn | None = None,
+) -> tuple[tuple[int, int], BBox | None]:
+    """算出全片共用的裁切框。预览和导出都用它，避免每帧各自缩放。"""
+
+    def report(cur: int, total: int, msg: str) -> None:
+        if progress:
+            progress(cur, total, msg)
+
+    def cancelled() -> bool:
+        return bool(cancel and cancel.is_set())
+
+    source = VideoSource(video_path)
+    try:
+        indices = source.sample_indices(settings.target_fps, settings.max_frames)
+        mattes, _keys = _read_mattes(
+            source, indices, settings, cancelled, report, len(indices), "统一裁切"
+        )
+        fh, fw = mattes[0].shape[:2]
+        bboxes = [opaque_bbox(m) for m in mattes]
+        cw, ch, union = canvas_spec(bboxes, settings.padding, settings.align, (fw, fh))
+        return (cw, ch), union
+    finally:
+        source.close()
 
 
 def render_preview(
