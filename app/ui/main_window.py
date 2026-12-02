@@ -1,0 +1,1278 @@
+"""主窗口：预览、参数、预设与后台导出。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from threading import Event
+
+import numpy as np
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QDragEnterEvent,
+    QDropEvent,
+    QImage,
+    QPainter,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.core.ai_matte import MODELS, download_state, model_ready, model_spec
+from app.core.frames import BBox, composite_checker, magnify_pixels
+from app.core.pipeline import Settings, export_video, process_single, render_preview
+from app.core.reader import VideoSource
+
+VIDEO_FILTER = "视频 (*.mp4 *.mov *.avi *.mkv *.webm *.m4v);;所有文件 (*.*)"
+VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
+
+STYLESHEET = """
+QMainWindow, QWidget { background: #1e1f22; color: #e8e8ea; font-size: 13px; }
+QLabel { color: #e8e8ea; }
+QGroupBox {
+    border: 1px solid #3a3d42; border-radius: 6px;
+    margin-top: 10px; padding: 10px 8px 8px 8px; font-weight: 600;
+}
+QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #c5c8ce; }
+QPushButton {
+    background: #3d4553; border: none; padding: 7px 12px; border-radius: 5px; color: #f2f2f4;
+}
+QPushButton:hover { background: #4d586a; }
+QPushButton:pressed { background: #323946; }
+QPushButton:disabled { background: #2a2d33; color: #777; }
+QPushButton#exportBtn {
+    background: #2f7fd1; font-weight: 700; padding: 10px; font-size: 14px;
+}
+QPushButton#exportBtn:hover { background: #3b8fe6; }
+QPushButton#presetBtn { background: #355a4a; padding: 6px 8px; }
+QPushButton#presetBtn:hover { background: #3f6d59; }
+QLabel#degree { font-weight: 700; min-width: 36px; }
+QPushButton#playBtn { background: #2f7d4a; font-weight: 700; padding: 8px 18px; }
+QPushButton#playBtn:hover { background: #3c9a5d; }
+QPushButton#modeAi, QPushButton#modeChroma {
+    padding: 10px 8px; font-size: 14px; font-weight: 700; border: 2px solid #3a3d42;
+}
+QPushButton#modeAi:checked {
+    background: #1d6cbd; color: white; border: 2px solid #8ec5ff;
+}
+QPushButton#modeChroma:checked {
+    background: #1f8a4c; color: white; border: 2px solid #7dffb2;
+}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+    background: #2b2e33; border: 1px solid #454a52; border-radius: 4px;
+    padding: 4px 6px; color: #f0f0f2; min-height: 22px;
+}
+QSlider::groove:horizontal { height: 6px; background: #3a3d42; border-radius: 3px; }
+QSlider::handle:horizontal {
+    width: 14px; height: 14px; margin: -5px 0; background: #6ea8e8; border-radius: 7px;
+}
+QProgressBar {
+    background: #2b2e33; border: 1px solid #454a52; border-radius: 4px;
+    text-align: center; height: 18px;
+}
+QProgressBar::chunk { background: #2f7fd1; border-radius: 3px; }
+QScrollArea { border: none; }
+QStatusBar { background: #18191c; color: #aaa; }
+"""
+
+
+def numpy_to_qimage(arr: np.ndarray) -> QImage:
+    arr = np.ascontiguousarray(arr)
+    h, w = arr.shape[:2]
+    if arr.ndim == 2:
+        img = QImage(arr.data, w, h, w, QImage.Format.Format_Grayscale8)
+    elif arr.shape[2] == 4:
+        img = QImage(arr.data, w, h, w * 4, QImage.Format.Format_RGBA8888)
+    else:
+        img = QImage(arr.data, w, h, w * 3, QImage.Format.Format_RGB888)
+    return img.copy()
+
+
+class ImageView(QWidget):
+    colorPicked = Signal(int, int, int)
+    cropCommitted = Signal(object)
+
+    def __init__(self, title: str, interactive: bool = False, parent=None) -> None:
+        super().__init__(parent)
+        self._title = title
+        self._interactive = interactive
+        self._rgb: np.ndarray | None = None
+        self._placeholder = "等待视频"
+        self.pick_mode = False
+        self.crop_mode = False
+        self.crop_rect: BBox | None = None
+        self._drag_start: tuple[int, int] | None = None
+        self._drag_end: tuple[int, int] | None = None
+        self._dst = QRect()
+        self.setMinimumSize(220, 160)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        if interactive:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def set_placeholder(self, text: str) -> None:
+        self._placeholder = text
+        self._rgb = None
+        self.update()
+
+    def set_image(self, rgb: np.ndarray | None) -> None:
+        self._rgb = None if rgb is None else np.ascontiguousarray(rgb)
+        self.update()
+
+    def set_crop_rect(self, rect: BBox | None) -> None:
+        self.crop_rect = rect
+        self.update()
+
+    def set_title(self, title: str) -> None:
+        self._title = title
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        return QSize(420, 280)
+
+    def _map_to_image(self, pos: QPoint) -> tuple[int, int] | None:
+        if self._rgb is None or self._dst.isEmpty():
+            return None
+        x = pos.x() - self._dst.x()
+        y = pos.y() - self._dst.y()
+        if x < 0 or y < 0 or x >= self._dst.width() or y >= self._dst.height():
+            return None
+        ih, iw = self._rgb.shape[:2]
+        ix = int(x * iw / self._dst.width())
+        iy = int(y * ih / self._dst.height())
+        ix = min(max(ix, 0), iw - 1)
+        iy = min(max(iy, 0), ih - 1)
+        return ix, iy
+
+    def paintEvent(self, event) -> None:  # noqa: ANN001
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(24, 25, 28))
+        painter.setPen(QColor(90, 94, 102))
+        painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        painter.setPen(QColor(160, 164, 172))
+        painter.drawText(10, 18, self._title)
+
+        if self._rgb is None:
+            painter.setPen(QColor(120, 124, 130))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._placeholder)
+            return
+
+        ih, iw = self._rgb.shape[:2]
+        avail = self.rect().adjusted(8, 24, -8, -8)
+        if avail.width() <= 1 or avail.height() <= 1:
+            return
+        scale = min(avail.width() / iw, avail.height() / ih)
+        dw, dh = max(1, int(iw * scale)), max(1, int(ih * scale))
+        x = avail.x() + (avail.width() - dw) // 2
+        y = avail.y() + (avail.height() - dh) // 2
+        self._dst = QRect(x, y, dw, dh)
+        pix = QPixmap.fromImage(numpy_to_qimage(self._rgb))
+        painter.drawPixmap(self._dst, pix)
+
+        def draw_box(rect: BBox, color: QColor) -> None:
+            rx, ry, rw, rh = rect
+            sx = self._dst.x() + rx * self._dst.width() / iw
+            sy = self._dst.y() + ry * self._dst.height() / ih
+            sw = rw * self._dst.width() / iw
+            sh = rh * self._dst.height() / ih
+            painter.setPen(QPen(color, 2))
+            painter.drawRect(QRect(int(sx), int(sy), int(sw), int(sh)))
+
+        if self.crop_rect:
+            draw_box(self.crop_rect, QColor(80, 220, 120))
+        if self._drag_start and self._drag_end:
+            x0, y0 = self._drag_start
+            x1, y1 = self._drag_end
+            box = (min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+            draw_box(box, QColor(240, 200, 70))
+
+    def mousePressEvent(self, event) -> None:  # noqa: ANN001
+        if not self._interactive or event.button() != Qt.MouseButton.LeftButton:
+            return
+        mapped = self._map_to_image(event.position().toPoint())
+        if mapped is None:
+            return
+        if self.pick_mode:
+            ix, iy = mapped
+            rgb = self._rgb[iy, ix]
+            self.colorPicked.emit(int(rgb[0]), int(rgb[1]), int(rgb[2]))
+            return
+        if self.crop_mode:
+            self._drag_start = mapped
+            self._drag_end = mapped
+            self.update()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: ANN001
+        if not self._drag_start:
+            return
+        mapped = self._map_to_image(event.position().toPoint())
+        if mapped:
+            self._drag_end = mapped
+            self.update()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: ANN001
+        if not self._drag_start or not self._drag_end:
+            self._drag_start = None
+            return
+        x0, y0 = self._drag_start
+        x1, y1 = self._drag_end
+        self._drag_start = None
+        self._drag_end = None
+        w, h = abs(x1 - x0), abs(y1 - y0)
+        if w < 4 or h < 4:
+            self.update()
+            return
+        rect = (min(x0, x1), min(y0, y1), w, h)
+        self.crop_rect = rect
+        self.cropCommitted.emit(rect)
+        self.update()
+
+
+class ExportWorker(QThread):
+    progressed = Signal(int, int, str)
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, video_path: str, settings: Settings, out_dir: str) -> None:
+        super().__init__()
+        self.video_path = video_path
+        self.settings = settings
+        self.out_dir = out_dir
+        self._cancel = Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        try:
+            root = export_video(
+                self.video_path,
+                self.settings,
+                self.out_dir,
+                cancel=self._cancel,
+                progress=lambda c, t, m: self.progressed.emit(c, t, m),
+            )
+            if self._cancel.is_set():
+                return
+            self.succeeded.emit(str(root))
+        except InterruptedError:
+            return
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class PreviewWorker(QThread):
+    ready = Signal(int, object, object, object)
+    failed = Signal(int, str)
+
+    def __init__(
+        self,
+        gen: int,
+        bgr: np.ndarray,
+        settings: Settings,
+        orig_rgb: np.ndarray,
+    ) -> None:
+        super().__init__()
+        self.gen = gen
+        self.bgr = bgr
+        self.settings = settings
+        self.orig_rgb = orig_rgb
+
+    def run(self) -> None:
+        try:
+            matted, _placed, pix = process_single(self.bgr, self.settings)
+            self.ready.emit(self.gen, self.orig_rgb, matted, pix)
+        except Exception as exc:
+            self.failed.emit(self.gen, str(exc))
+
+
+class PlaybackWorker(QThread):
+    progressed = Signal(int, int, str)
+    ready = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, video_path: str, settings: Settings) -> None:
+        super().__init__()
+        self.video_path = video_path
+        self.settings = settings
+        self._cancel = Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        try:
+            clip = render_preview(
+                self.video_path,
+                self.settings,
+                cancel=self._cancel,
+                progress=lambda c, t, m: self.progressed.emit(c, t, m),
+            )
+            if self._cancel.is_set():
+                return
+            self.ready.emit(clip)
+        except InterruptedError:
+            return
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("视频抠像裁剪 · 序列帧导出")
+        self.resize(1280, 820)
+        self.setAcceptDrops(True)
+        self.setStyleSheet(STYLESHEET)
+
+        self._video: VideoSource | None = None
+        self._indices: list[int] = []
+        self._export: ExportWorker | None = None
+        self._preview: PreviewWorker | None = None
+        self._preview_gen = 0
+        self._crop: BBox | None = None
+        self._chroma = (0, 177, 64)
+        self._pick_armed = False
+        self._clip: tuple | None = None
+        self._clip_key: tuple | None = None
+        self._prep_key: tuple | None = None
+        self._playing = False
+        self._preparing = False
+        self._prep: PlaybackWorker | None = None
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._run_preview)
+        self._play_timer = QTimer(self)
+        self._play_timer.timeout.connect(self._play_tick)
+        self._download_seq = 0
+        self._download_timer = QTimer(self)
+        self._download_timer.timeout.connect(self._poll_download)
+        self._download_timer.start(400)
+
+        self._build_ui()
+        self._apply_preset("pixel")
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(8, 8, 8, 8)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        layout.addWidget(splitter)
+
+        left = QWidget()
+        left_l = QVBoxLayout(left)
+        left_l.setContentsMargins(0, 0, 0, 0)
+        self.mode_banner = QLabel("当前模式")
+        self.mode_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.mode_banner.setFixedHeight(40)
+        left_l.addWidget(self.mode_banner)
+        top_row = QHBoxLayout()
+        self.view_orig = ImageView("原片", interactive=True)
+        self.view_matte = ImageView("抠像")
+        self.view_orig.colorPicked.connect(self._on_color_picked)
+        self.view_orig.cropCommitted.connect(self._on_crop)
+        top_row.addWidget(self.view_orig, 1)
+        top_row.addWidget(self.view_matte, 1)
+        left_l.addLayout(top_row, 2)
+        self.view_pix = ImageView("像素化（最近邻放大预览）")
+        left_l.addWidget(self.view_pix, 3)
+
+        time_row = QHBoxLayout()
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setEnabled(False)
+        self.slider.valueChanged.connect(lambda _v: self._schedule_preview())
+        self.slider.sliderPressed.connect(self._pause_for_scrub)
+        self.frame_label = QLabel("0 / 0")
+        time_row.addWidget(self.slider, 1)
+        time_row.addWidget(self.frame_label)
+        left_l.addLayout(time_row)
+        play_row = QHBoxLayout()
+        self.play_btn = QPushButton("播放")
+        self.play_btn.setObjectName("playBtn")
+        self.play_btn.clicked.connect(self._toggle_play)
+        self.loop_chk = QCheckBox("循环")
+        self.loop_chk.setChecked(True)
+        play_row.addWidget(self.play_btn)
+        play_row.addWidget(self.loop_chk)
+        play_row.addStretch(1)
+        left_l.addLayout(play_row)
+        splitter.addWidget(left)
+
+        panel = self._build_panel()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(panel)
+        scroll.setMinimumWidth(320)
+        scroll.setMaximumWidth(400)
+        splitter.addWidget(scroll)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+
+        bar = QStatusBar()
+        self.setStatusBar(bar)
+        self._status("将视频拖入窗口，或点击打开")
+
+    def _build_panel(self) -> QWidget:
+        panel = QWidget()
+        v = QVBoxLayout(panel)
+        v.setSpacing(8)
+
+        preset_box = QGroupBox("一键预设")
+        preset_grid = QGridLayout(preset_box)
+        preset_grid.setSpacing(6)
+        scene_presets = (
+            ("像素角色", "pixel"),
+            ("小像素", "tiny"),
+            ("高清序列", "clean"),
+            ("绿幕去边", "chroma"),
+            ("快速预览", "fast"),
+            ("真人照片", "photo"),
+        )
+        for i, (label, key) in enumerate(scene_presets):
+            btn = QPushButton(label)
+            btn.setObjectName("presetBtn")
+            btn.setToolTip(self._preset_tip(key))
+            btn.clicked.connect(lambda _checked=False, name=key: self._apply_preset(name))
+            preset_grid.addWidget(btn, i // 2, i % 2)
+        preset_note = QLabel("点一次会写入下面的全部参数。数值旁会标出当前是弱、标准还是强。")
+        preset_note.setWordWrap(True)
+        preset_note.setStyleSheet("color:#9aa0a8; font-weight:400;")
+        preset_grid.addWidget(preset_note, 3, 0, 1, 2)
+        v.addWidget(preset_box)
+
+        video_g = QGroupBox("视频")
+        vf = QVBoxLayout(video_g)
+        open_btn = QPushButton("打开视频…")
+        open_btn.clicked.connect(self._open_dialog)
+        vf.addWidget(open_btn)
+        self.info_label = QLabel("未加载")
+        self.info_label.setWordWrap(True)
+        vf.addWidget(self.info_label)
+        v.addWidget(video_g)
+
+        self.matte_g = QGroupBox("抠像")
+        mf = QVBoxLayout(self.matte_g)
+        mode_row = QHBoxLayout()
+        self.btn_ai = QPushButton("AI 抠像")
+        self.btn_chroma = QPushButton("色键抠像")
+        self.btn_ai.setObjectName("modeAi")
+        self.btn_chroma.setObjectName("modeChroma")
+        self.btn_ai.setCheckable(True)
+        self.btn_chroma.setCheckable(True)
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        self.mode_group.addButton(self.btn_ai)
+        self.mode_group.addButton(self.btn_chroma)
+        self.btn_ai.toggled.connect(self._on_mode)
+        mode_row.addWidget(self.btn_ai)
+        mode_row.addWidget(self.btn_chroma)
+        mf.addLayout(mode_row)
+
+        self.ai_box = QWidget()
+        ai_l = QVBoxLayout(self.ai_box)
+        ai_l.setContentsMargins(0, 6, 0, 0)
+        self.model_combo = QComboBox()
+        for spec in MODELS:
+            self.model_combo.addItem(spec.label, spec.model_id)
+        self.model_combo.currentIndexChanged.connect(self._on_model)
+        ai_l.addWidget(self.model_combo)
+        self.model_hint = QLabel("")
+        self.model_hint.setWordWrap(True)
+        self.model_hint.setStyleSheet("color:#c5d4c8; font-weight:400;")
+        ai_l.addWidget(self.model_hint)
+        mf.addWidget(self.ai_box)
+
+        self.chroma_box = QWidget()
+        chroma_form = QFormLayout(self.chroma_box)
+        chroma_form.setContentsMargins(0, 6, 0, 0)
+        self.hue_tol = QSpinBox()
+        self.hue_tol.setRange(1, 90)
+        self.hue_tol.setValue(22)
+        self.sat_tol = QSpinBox()
+        self.sat_tol.setRange(0, 255)
+        self.sat_tol.setValue(80)
+        self.val_tol = QSpinBox()
+        self.val_tol.setRange(0, 255)
+        self.val_tol.setValue(80)
+        self.hue_degree = self._degree_label("色相容差越大，抠得越强")
+        self.sat_degree = self._degree_label("饱和容差越大，越容易把相近颜色抠掉")
+        self.val_degree = self._degree_label("明度容差越大，越容易把相近明暗抠掉")
+        chroma_form.addRow("色相容差", self._spin_row(self.hue_tol, self.hue_degree))
+        chroma_form.addRow("饱和容差", self._spin_row(self.sat_tol, self.sat_degree))
+        chroma_form.addRow("明度容差", self._spin_row(self.val_tol, self.val_degree))
+        mf.addWidget(self.chroma_box)
+
+        color_row = QHBoxLayout()
+        self.color_caption = QLabel("幕布取色")
+        self.pick_btn = QPushButton("吸管")
+        self.pick_btn.setCheckable(True)
+        self.pick_btn.toggled.connect(self._toggle_pick)
+        self.swatch = QPushButton()
+        self.swatch.setFixedSize(36, 28)
+        self.swatch.clicked.connect(self._pick_dialog)
+        self._update_swatch()
+        color_row.addWidget(self.color_caption)
+        color_row.addWidget(self.pick_btn)
+        color_row.addWidget(self.swatch)
+        color_row.addStretch()
+        mf.addLayout(color_row)
+        self.manual_key = QCheckBox("AI 去溢色时使用吸取的颜色（否则自动取画面边缘）")
+        self.manual_key.setStyleSheet("font-weight:400;")
+        mf.addWidget(self.manual_key)
+
+        edge_form = QFormLayout()
+        self.feather = QSpinBox()
+        self.feather.setRange(0, 12)
+        self.feather.setValue(1)
+        self.spill = QSpinBox()
+        self.spill.setRange(0, 100)
+        self.spill.setValue(80)
+        self.choke = QSpinBox()
+        self.choke.setRange(0, 6)
+        self.choke.setValue(1)
+        self.feather_degree = self._degree_label("羽化越大，边缘越柔")
+        self.spill_degree = self._degree_label("去溢色越大，幕布色清得越狠")
+        self.choke_degree = self._degree_label("收缩越大，边缘吃进去越多")
+        edge_form.addRow("羽化", self._spin_row(self.feather, self.feather_degree))
+        edge_form.addRow("去溢色", self._spin_row(self.spill, self.spill_degree))
+        edge_form.addRow("边缘收缩", self._spin_row(self.choke, self.choke_degree))
+        mf.addLayout(edge_form)
+        v.addWidget(self.matte_g)
+
+        crop_g = QGroupBox("裁切与对齐")
+        cf = QFormLayout(crop_g)
+        self.fps = QDoubleSpinBox()
+        self.fps.setRange(1, 60)
+        self.fps.setDecimals(1)
+        self.fps.setValue(12)
+        self.fps.valueChanged.connect(self._rebuild_timeline)
+        self.fps_degree = self._degree_label("帧率越高，抽得越密")
+        cf.addRow("抽帧 FPS", self._spin_row(self.fps, self.fps_degree))
+        crop_row = QHBoxLayout()
+        self.crop_chk = QCheckBox("手动裁切框")
+        self.crop_chk.toggled.connect(self._toggle_crop)
+        clear_crop = QPushButton("清除")
+        clear_crop.clicked.connect(self._clear_crop)
+        crop_row.addWidget(self.crop_chk)
+        crop_row.addWidget(clear_crop)
+        cf.addRow(crop_row)
+        self.align = QComboBox()
+        self.align.addItem("底边居中", "bottom_center")
+        self.align.addItem("居中", "center")
+        self.align.addItem("保持原位", "keep_position")
+        cf.addRow("对齐", self.align)
+        self.padding = QSpinBox()
+        self.padding.setRange(0, 64)
+        self.padding.setValue(4)
+        cf.addRow("边距", self.padding)
+        v.addWidget(crop_g)
+
+        pix_g = QGroupBox("像素化")
+        pf = QFormLayout(pix_g)
+        self.pixelate = QCheckBox("启用图形压缩 / 像素化")
+        self.pixelate.setChecked(True)
+        pf.addRow(self.pixelate)
+        self.target_h = QSpinBox()
+        self.target_h.setRange(16, 1024)
+        self.target_h.setValue(128)
+        self.height_degree = self._degree_label("高度越低，像素化越强")
+        pf.addRow("目标高度", self._spin_row(self.target_h, self.height_degree))
+        self.colors = QSpinBox()
+        self.colors.setRange(2, 64)
+        self.colors.setValue(24)
+        self.color_degree = self._degree_label("色数越少，压缩越强")
+        pf.addRow("色数", self._spin_row(self.colors, self.color_degree))
+        self.hard_alpha = QCheckBox("硬边透明")
+        self.hard_alpha.setChecked(True)
+        pf.addRow(self.hard_alpha)
+        v.addWidget(pix_g)
+
+        exp_g = QGroupBox("导出")
+        ef = QVBoxLayout(exp_g)
+        dir_row = QHBoxLayout()
+        self.out_dir = QLineEdit(str(Path(__file__).resolve().parents[2] / "output"))
+        browse = QPushButton("…")
+        browse.setFixedWidth(36)
+        browse.clicked.connect(self._browse_out)
+        dir_row.addWidget(self.out_dir)
+        dir_row.addWidget(browse)
+        ef.addLayout(dir_row)
+        self.export_btn = QPushButton("一键导出")
+        self.export_btn.setObjectName("exportBtn")
+        self.export_btn.clicked.connect(self._start_export)
+        ef.addWidget(self.export_btn)
+        self.cancel_btn = QPushButton("取消导出")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self._cancel_export)
+        ef.addWidget(self.cancel_btn)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        ef.addWidget(self.progress)
+        v.addWidget(exp_g)
+        v.addStretch()
+
+        for w in (
+            self.hue_tol,
+            self.sat_tol,
+            self.val_tol,
+            self.feather,
+            self.spill,
+            self.choke,
+            self.manual_key,
+            self.align,
+            self.padding,
+            self.pixelate,
+            self.target_h,
+            self.colors,
+            self.hard_alpha,
+        ):
+            if isinstance(w, QComboBox):
+                w.currentIndexChanged.connect(lambda _i: self._schedule_preview())
+            elif isinstance(w, QCheckBox):
+                w.toggled.connect(lambda _v: self._schedule_preview())
+            else:
+                w.valueChanged.connect(lambda _v: self._schedule_preview())
+        self._track_degree(self.hue_tol, self.hue_degree, 16, 28)
+        self._track_degree(self.sat_tol, self.sat_degree, 70, 95)
+        self._track_degree(self.val_tol, self.val_degree, 70, 95)
+        self._track_degree(self.feather, self.feather_degree, 0, 1)
+        self._track_degree(self.spill, self.spill_degree, 45, 82)
+        self._track_degree(self.choke, self.choke_degree, 0, 1)
+        self._track_degree(self.fps, self.fps_degree, 8, 15)
+        self._track_degree(self.target_h, self.height_degree, 48, 128, invert=True)
+        self._track_degree(self.colors, self.color_degree, 16, 24, invert=True)
+        return panel
+
+    def _status(self, text: str) -> None:
+        self.statusBar().showMessage(text)
+
+    def _update_swatch(self) -> None:
+        r, g, b = self._chroma
+        self.swatch.setStyleSheet(
+            f"background: rgb({r},{g},{b}); border: 1px solid #888; border-radius: 4px;"
+        )
+
+    def _degree_label(self, tip: str) -> QLabel:
+        label = QLabel("标准")
+        label.setObjectName("degree")
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setToolTip(tip)
+        return label
+
+    def _spin_row(self, editor: QWidget, degree: QLabel) -> QWidget:
+        host = QWidget()
+        row = QHBoxLayout(host)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        row.addWidget(editor, 1)
+        row.addWidget(degree)
+        return host
+
+    def _track_degree(
+        self,
+        spin: QSpinBox | QDoubleSpinBox,
+        label: QLabel,
+        weak_max: float,
+        standard_max: float,
+        invert: bool = False,
+    ) -> None:
+        colors = {"弱": "#8eb4d4", "标准": "#9ddeaf", "强": "#e2b15a"}
+
+        def refresh(*_args) -> None:
+            value = float(spin.value())
+            if invert:
+                if value <= weak_max:
+                    text = "强"
+                elif value <= standard_max:
+                    text = "标准"
+                else:
+                    text = "弱"
+            elif value <= weak_max:
+                text = "弱"
+            elif value <= standard_max:
+                text = "标准"
+            else:
+                text = "强"
+            label.setText(text)
+            label.setStyleSheet(f"color:{colors[text]}; font-weight:700;")
+
+        spin.valueChanged.connect(refresh)
+        refresh()
+
+    def _preset_tip(self, name: str) -> str:
+        tips = {
+            "pixel": "AI 动漫模型，12 FPS，高度 128，24 色。适合绿幕角色序列帧。",
+            "tiny": "更小的像素图：8 FPS，高度 48，16 色。适合图标或小精灵。",
+            "clean": "不像素化，保留抠像后的清晰边缘。适合要再手工处理的序列。",
+            "chroma": "绿幕色键，容差标准，去溢色强，边缘收缩 2。",
+            "fast": "轻量模型，8 FPS，高度 64。先看构图，边缘较粗。",
+            "photo": "真人模型，不像素化，轻度去溢色。不要用于卡通角色。",
+        }
+        return tips.get(name, "")
+
+    def _select_model(self, model_id: str) -> None:
+        idx = self.model_combo.findData(model_id)
+        if idx >= 0:
+            self.model_combo.setCurrentIndex(idx)
+
+    def _apply_preset(self, name: str) -> None:
+        spec = {
+            "mode": "ai",
+            "model": "isnet-anime",
+            "hue": 22,
+            "sat": 80,
+            "val": 80,
+            "feather": 1,
+            "spill": 80,
+            "choke": 1,
+            "fps": 12.0,
+            "align": 0,
+            "padding": 4,
+            "pixel": True,
+            "height": 128,
+            "colors": 24,
+        }
+        spec.update(
+            {
+                "tiny": {"fps": 8.0, "height": 48, "colors": 16},
+                "clean": {"pixel": False, "spill": 70},
+                "fast": {
+                    "model": "u2netp",
+                    "spill": 60,
+                    "feather": 0,
+                    "fps": 8.0,
+                    "height": 64,
+                    "colors": 16,
+                },
+                "photo": {
+                    "model": "u2net_human_seg",
+                    "spill": 40,
+                    "choke": 0,
+                    "align": 1,
+                    "pixel": False,
+                },
+                "chroma": {"mode": "chroma", "spill": 85, "choke": 2},
+            }.get(name, {})
+        )
+        self.manual_key.setChecked(False)
+        self.hard_alpha.setChecked(True)
+        if spec["mode"] == "chroma":
+            self.btn_chroma.setChecked(True)
+            self._chroma = (0, 177, 64)
+            self._update_swatch()
+        else:
+            self.btn_ai.setChecked(True)
+            self._select_model(str(spec["model"]))
+        self.hue_tol.setValue(int(spec["hue"]))
+        self.sat_tol.setValue(int(spec["sat"]))
+        self.val_tol.setValue(int(spec["val"]))
+        self.feather.setValue(int(spec["feather"]))
+        self.spill.setValue(int(spec["spill"]))
+        self.choke.setValue(int(spec["choke"]))
+        self.fps.setValue(float(spec["fps"]))
+        self.align.setCurrentIndex(int(spec["align"]))
+        self.padding.setValue(int(spec["padding"]))
+        self.pixelate.setChecked(bool(spec["pixel"]))
+        self.target_h.setValue(int(spec["height"]))
+        self.colors.setValue(int(spec["colors"]))
+        self._on_mode()
+        self._schedule_preview()
+
+    def _on_model(self, *_args) -> None:
+        self._refresh_mode_banner()
+        self._schedule_preview()
+
+    def _on_mode(self, *_args) -> None:
+        chroma = self.btn_chroma.isChecked()
+        self.chroma_box.setVisible(chroma)
+        self.ai_box.setVisible(not chroma)
+        self.manual_key.setVisible(not chroma)
+        self.color_caption.setText("幕布取色" if chroma else "溢色参考色")
+        self.matte_g.setTitle("抠像 · 色键" if chroma else "抠像 · AI")
+        self._refresh_mode_banner()
+        self._schedule_preview()
+
+    def _refresh_mode_banner(self) -> None:
+        if not hasattr(self, "mode_banner"):
+            return
+        if self.btn_chroma.isChecked():
+            text = "当前模式：色键抠像"
+            style = (
+                "background:#143d28; color:#d8ffe8; border:2px solid #3dce7a;"
+                "border-radius:6px; font-size:16px; font-weight:700;"
+            )
+            self.view_matte.set_title("抠像结果 · 色键")
+        else:
+            model_id = self.model_combo.currentData() or "isnet-anime"
+            spec = model_spec(str(model_id))
+            short = spec.label.split("·")[0].strip()
+            text = f"当前模式：AI 抠像 · {short}"
+            style = (
+                "background:#13283f; color:#e5f1ff; border:2px solid #3b8fe6;"
+                "border-radius:6px; font-size:16px; font-weight:700;"
+            )
+            self.view_matte.set_title("抠像结果 · AI")
+            state = "模型已在本地" if model_ready(spec.model_id) else f"首次使用会下载约 {spec.size_mb}MB"
+            self.model_hint.setText(f"{spec.scene}\n（{state}）")
+        self.mode_banner.setText(text)
+        self.mode_banner.setStyleSheet(style)
+
+    def _toggle_pick(self, on: bool) -> None:
+        self._pick_armed = on
+        self.view_orig.pick_mode = on
+        self.view_orig.crop_mode = (not on) and self.crop_chk.isChecked()
+        self.view_orig.setCursor(
+            Qt.CursorShape.CrossCursor if on else Qt.CursorShape.ArrowCursor
+        )
+        if on:
+            self._status("点击原片拾取背景色")
+
+    def _pick_dialog(self) -> None:
+        color = QColorDialog.getColor(QColor(*self._chroma), self, "背景色")
+        if color.isValid():
+            self._chroma = (color.red(), color.green(), color.blue())
+            self._update_swatch()
+            self._schedule_preview()
+
+    def _on_color_picked(self, r: int, g: int, b: int) -> None:
+        self._chroma = (r, g, b)
+        self._update_swatch()
+        self.pick_btn.setChecked(False)
+        self._status(f"已取色 RGB({r}, {g}, {b})")
+        self._schedule_preview()
+
+    def _toggle_crop(self, on: bool) -> None:
+        self.view_orig.crop_mode = on and not self.pick_btn.isChecked()
+        if on:
+            self._status("在原片上拖拽框选角色区域")
+        self._schedule_preview()
+
+    def _on_crop(self, rect: object) -> None:
+        self._crop = rect if self.crop_chk.isChecked() else None
+        self.view_orig.set_crop_rect(self._crop)
+        self._schedule_preview()
+
+    def _clear_crop(self) -> None:
+        self._crop = None
+        self.crop_chk.setChecked(False)
+        self.view_orig.set_crop_rect(None)
+        self._schedule_preview()
+
+    def _browse_out(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "导出目录", self.out_dir.text())
+        if d:
+            self.out_dir.setText(d)
+
+    def _open_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "打开视频", "", VIDEO_FILTER)
+        if path:
+            self.load_video(path)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        for url in event.mimeData().urls():
+            path = Path(url.toLocalFile())
+            if path.suffix.lower() in VIDEO_EXTS:
+                self.load_video(str(path))
+                return
+        self._status("请拖入视频文件")
+
+    def load_video(self, path: str) -> None:
+        self._set_playing(False)
+        self._cancel_prepare()
+        self._clip = None
+        self._clip_key = None
+        try:
+            if self._video:
+                self._video.close()
+            self._video = VideoSource(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "打开失败", str(exc))
+            return
+        self._crop = None
+        self.view_orig.set_crop_rect(None)
+        self._rebuild_timeline()
+        info = self._video.info
+        self.info_label.setText(
+            f"{Path(path).name}\n{info.width}×{info.height} · {info.fps:.2f} fps · "
+            f"{info.duration:.2f}s · {info.frame_count} 帧"
+        )
+        self._status(f"已加载 {Path(path).name}")
+        self.slider.setEnabled(True)
+        self._schedule_preview()
+
+    def _rebuild_timeline(self) -> None:
+        if not self._video:
+            return
+        self._set_playing(False)
+        self._cancel_prepare()
+        self._clip = None
+        self._clip_key = None
+        self._indices = self._video.sample_indices(float(self.fps.value()))
+        self.slider.blockSignals(True)
+        self.slider.setMinimum(0)
+        self.slider.setMaximum(max(0, len(self._indices) - 1))
+        self.slider.setValue(0)
+        self.slider.blockSignals(False)
+        self._update_frame_label()
+        self._schedule_preview()
+
+    def _update_frame_label(self) -> None:
+        n = len(self._indices)
+        self.frame_label.setText(f"{self.slider.value() + 1 if n else 0} / {n}")
+
+    def collect_settings(self) -> Settings:
+        crop = self._crop if self.crop_chk.isChecked() else None
+        return Settings(
+            matte_mode="chroma" if self.btn_chroma.isChecked() else "ai",
+            chroma_color=self._chroma,
+            hue_tol=self.hue_tol.value(),
+            sat_tol=self.sat_tol.value(),
+            val_tol=self.val_tol.value(),
+            feather=self.feather.value(),
+            spill_strength=self.spill.value(),
+            choke=self.choke.value(),
+            manual_key=self.manual_key.isChecked(),
+            ai_model=str(self.model_combo.currentData() or "isnet-anime"),
+            target_fps=float(self.fps.value()),
+            crop_rect=crop,
+            align=self.align.currentData(),
+            padding=self.padding.value(),
+            pixelate=self.pixelate.isChecked(),
+            target_height=self.target_h.value(),
+            palette_colors=self.colors.value(),
+            hard_alpha=self.hard_alpha.isChecked(),
+        )
+
+    def _settings_key(self) -> tuple:
+        settings = self.collect_settings()
+        return (
+            self._video.path if self._video else "",
+            tuple(self._indices),
+            settings.matte_mode,
+            settings.chroma_color,
+            settings.manual_key,
+            settings.hue_tol,
+            settings.sat_tol,
+            settings.val_tol,
+            settings.feather,
+            settings.spill_strength,
+            settings.choke,
+            settings.ai_model,
+            settings.crop_rect,
+            settings.align,
+            settings.padding,
+            settings.pixelate,
+            settings.target_height,
+            settings.palette_colors,
+            settings.hard_alpha,
+            settings.min_alpha,
+            settings.despeckle,
+        )
+
+    def _schedule_preview(self) -> None:
+        self._update_frame_label()
+        if not self._video:
+            return
+        key = self._settings_key()
+        if self._playing or self._preparing:
+            if key != self._clip_key and key != self._prep_key:
+                self._set_playing(False)
+                self._cancel_prepare()
+            elif self._playing and self._clip and key == self._clip_key:
+                return
+            elif self._preparing and key == self._prep_key:
+                return
+        if self._clip and key != self._clip_key:
+            self._clip = None
+        if self._clip and key == self._clip_key:
+            self._show_clip_frame(min(self.slider.value(), len(self._clip[2]) - 1))
+            return
+        self._timer.start(160)
+
+    def _run_preview(self) -> None:
+        if not self._video or not self._indices:
+            return
+        idx = self._indices[min(self.slider.value(), len(self._indices) - 1)]
+        try:
+            bgr = self._video.read_frame(idx)
+        except Exception as exc:
+            self._status(f"读帧失败：{exc}")
+            return
+        orig = bgr[:, :, ::-1].copy()
+        settings = self.collect_settings()
+        self._preview_gen += 1
+        gen = self._preview_gen
+        if settings.matte_mode == "chroma":
+            try:
+                matted, _placed, pix = process_single(bgr, settings)
+                self._show_preview(orig, matted, pix)
+            except Exception as exc:
+                self._status(str(exc))
+            return
+        if self._preview and self._preview.isRunning():
+            return
+        if not model_ready(settings.ai_model):
+            spec = model_spec(settings.ai_model)
+            text = f"正在下载 {spec.label.split('·')[0].strip()}（约 {spec.size_mb} MB）…"
+            self.view_matte.set_placeholder(text)
+            self.view_pix.set_placeholder(text)
+            self._status(text)
+            self.progress.setValue(0)
+        else:
+            self.view_matte.set_placeholder("AI 抠像中…")
+            self.view_pix.set_placeholder("AI 抠像中…")
+        self._preview = PreviewWorker(gen, bgr, settings, orig)
+        self._preview.ready.connect(self._on_preview_ready)
+        self._preview.failed.connect(self._on_preview_failed)
+        self._preview.start()
+
+    def _on_preview_ready(self, gen: int, orig, matted, pix) -> None:  # noqa: ANN001
+        if gen != self._preview_gen:
+            self._timer.start(40)
+            return
+        self._show_preview(orig, matted, pix)
+
+    def _on_preview_failed(self, gen: int, message: str) -> None:
+        if gen != self._preview_gen:
+            self._timer.start(40)
+            return
+        self.view_matte.set_placeholder(message)
+        self.view_pix.set_placeholder("抠像失败")
+        self._status(message)
+
+    def _poll_download(self) -> None:
+        state = download_state()
+        if state.seq == self._download_seq or not state.message:
+            return
+        self._download_seq = state.seq
+        self._status(state.message)
+        if state.total > 0:
+            self.progress.setValue(min(100, int(state.done * 100 / state.total)))
+        elif state.active:
+            self.progress.setValue(0)
+        if self._preview and self._preview.isRunning():
+            self.view_matte.set_placeholder(state.message)
+            self.view_pix.set_placeholder(state.message)
+
+    def _show_preview(self, orig: np.ndarray, matted: np.ndarray, pix: np.ndarray) -> None:
+        self.view_orig.set_image(orig)
+        self.view_orig.set_crop_rect(self._crop if self.crop_chk.isChecked() else None)
+        self.view_matte.set_image(composite_checker(matted, 10))
+        shown = magnify_pixels(pix, 280)
+        self.view_pix.set_image(composite_checker(shown, 8))
+
+    def _start_export(self) -> None:
+        if not self._video:
+            QMessageBox.information(self, "提示", "请先打开视频")
+            return
+        self._set_playing(False)
+        self._cancel_prepare()
+        out = self.out_dir.text().strip()
+        if not out:
+            QMessageBox.information(self, "提示", "请选择导出目录")
+            return
+        Path(out).mkdir(parents=True, exist_ok=True)
+        settings = self.collect_settings()
+        if settings.matte_mode == "ai":
+            self._status("AI 导出可能较慢，首次还需下载模型…")
+        self.export_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
+        self.progress.setValue(0)
+        self._export = ExportWorker(self._video.path, settings, out)
+        self._export.progressed.connect(self._on_progress)
+        self._export.succeeded.connect(self._on_exported)
+        self._export.failed.connect(self._on_export_failed)
+        self._export.finished.connect(self._export_finished)
+        self._export.start()
+
+    def _cancel_export(self) -> None:
+        if self._export:
+            self._export.cancel()
+            self._status("正在取消…")
+
+    def _on_progress(self, cur: int, total: int, msg: str) -> None:
+        total = max(total, 1)
+        self.progress.setValue(int(cur * 100 / total))
+        self._status(msg)
+
+    def _on_exported(self, path: str) -> None:
+        self.progress.setValue(100)
+        self._status(f"已导出到 {path}")
+        QMessageBox.information(self, "导出完成", f"已写出：\n{path}")
+
+    def _on_export_failed(self, message: str) -> None:
+        QMessageBox.critical(self, "导出失败", message)
+        self._status(message)
+
+    def _export_finished(self) -> None:
+        self.export_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
+
+    def _toggle_play(self) -> None:
+        if not self._video:
+            self._status("请先打开视频")
+            return
+        if self._export and self._export.isRunning():
+            self._status("导出进行中，请稍后再播放")
+            return
+        if self._preparing:
+            self._cancel_prepare()
+            self._status("已停止准备动画")
+            return
+        if self._playing:
+            self._set_playing(False)
+            self._status("已暂停")
+            return
+        key = self._settings_key()
+        if self._clip and self._clip_key == key:
+            self._set_playing(True)
+            self._status(f"播放中 · {len(self._clip[2])} 帧 · 统一画布")
+            return
+        self._start_prepare(key)
+
+    def _start_prepare(self, key: tuple) -> None:
+        self._preparing = True
+        self._prep_key = key
+        self.play_btn.setText("停止")
+        self.progress.setValue(0)
+        settings = self.collect_settings()
+        if settings.matte_mode == "ai" and not model_ready(settings.ai_model):
+            spec = model_spec(settings.ai_model)
+            self._status(f"正在下载 {spec.label}（约 {spec.size_mb}MB），完成后准备动画")
+        else:
+            self._status("正在按统一画布准备全部抽帧，准备好后自动播放")
+        self._prep = PlaybackWorker(self._video.path, settings)  # type: ignore[union-attr]
+        self._prep.progressed.connect(self._on_progress)
+        self._prep.ready.connect(self._on_clip_ready)
+        self._prep.failed.connect(self._on_clip_failed)
+        self._prep.start()
+
+    def _cancel_prepare(self) -> None:
+        self._preparing = False
+        self._prep_key = None
+        if self._prep:
+            self._prep.cancel()
+        if not self._playing:
+            self.play_btn.setText("播放")
+
+    def _on_clip_ready(self, clip: object) -> None:
+        self._preparing = False
+        if self._prep_key != self._settings_key():
+            self.play_btn.setText("播放")
+            return
+        if not isinstance(clip, tuple) or len(clip) != 3 or not clip[2]:
+            self.play_btn.setText("播放")
+            self._status("没有可播放的帧")
+            return
+        self._clip = clip
+        self._clip_key = self._prep_key
+        self.progress.setValue(0)
+        self.slider.blockSignals(True)
+        self.slider.setValue(0)
+        self.slider.blockSignals(False)
+        self._show_clip_frame(0)
+        self._set_playing(True)
+        self._status(f"播放中 · {len(clip[2])} 帧 · 统一画布")
+
+    def _on_clip_failed(self, message: str) -> None:
+        self._preparing = False
+        self.play_btn.setText("播放")
+        self._status(message)
+        QMessageBox.critical(self, "无法播放", message)
+
+    def _set_playing(self, on: bool) -> None:
+        self._playing = on
+        if on:
+            fps = max(1.0, float(self.fps.value()))
+            self._play_timer.start(max(15, int(1000 / fps)))
+            self.play_btn.setText("暂停")
+            self.view_pix.set_title("序列帧播放")
+        else:
+            self._play_timer.stop()
+            if not self._preparing:
+                self.play_btn.setText("播放")
+            self.view_pix.set_title("像素化（最近邻放大预览）")
+
+    def _play_tick(self) -> None:
+        if not self._clip:
+            self._set_playing(False)
+            return
+        n = len(self._clip[2])
+        if n <= 0:
+            self._set_playing(False)
+            return
+        i = self.slider.value() + 1
+        if i >= n:
+            if self.loop_chk.isChecked():
+                i = 0
+            else:
+                self._set_playing(False)
+                self._status("播放结束")
+                return
+        self.slider.blockSignals(True)
+        self.slider.setValue(i)
+        self.slider.blockSignals(False)
+        self._update_frame_label()
+        self._show_clip_frame(i)
+
+    def _show_clip_frame(self, index: int) -> None:
+        if not self._clip:
+            return
+        origs, mattes, pixels = self._clip
+        index = max(0, min(index, len(pixels) - 1))
+        self.view_orig.set_image(origs[index])
+        self.view_orig.set_crop_rect(None)
+        self.view_matte.set_image(composite_checker(mattes[index], 10))
+        shown = magnify_pixels(pixels[index], 280)
+        self.view_pix.set_image(composite_checker(shown, 8))
+        self._update_frame_label()
+
+    def _pause_for_scrub(self) -> None:
+        if self._playing:
+            self._set_playing(False)
+
+    def closeEvent(self, event) -> None:  # noqa: ANN001
+        self._set_playing(False)
+        if self._prep and self._prep.isRunning():
+            self._prep.cancel()
+            self._prep.wait(2000)
+        if self._export and self._export.isRunning():
+            self._export.cancel()
+            self._export.wait(2000)
+        if self._preview and self._preview.isRunning():
+            self._preview.wait(500)
+        if self._video:
+            self._video.close()
+        super().closeEvent(event)

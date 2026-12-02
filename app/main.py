@@ -1,0 +1,86 @@
+"""入口：图形界面，或命令行导出。"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+
+def _parse_color(text: str) -> tuple[int, int, int]:
+    raw = text.strip().lstrip("#")
+    if len(raw) != 6:
+        raise argparse.ArgumentTypeError("颜色应为 RRGGBB")
+    return int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="视频抠像裁剪 · 导出游戏序列帧")
+    p.add_argument("--export", metavar="VIDEO", help="无界面导出该视频")
+    p.add_argument("--mode", choices=["ai", "chroma"], default="ai")
+    p.add_argument("--out", default="output", help="导出根目录")
+    p.add_argument("--fps", type=float, default=12)
+    p.add_argument("--height", type=int, default=128, help="像素化目标高度")
+    p.add_argument("--colors", type=int, default=24)
+    p.add_argument("--no-pixelate", action="store_true")
+    p.add_argument(
+        "--align",
+        choices=["bottom_center", "center", "keep_position"],
+        default="bottom_center",
+    )
+    p.add_argument("--max-frames", type=int, default=0)
+    p.add_argument("--chroma", default="00b140", type=str, help="色键背景 RRGGBB")
+    p.add_argument("--model", default="isnet-anime", help="AI 模型 id")
+    p.add_argument("--padding", type=int, default=4)
+    return p
+
+
+def run_export(args: argparse.Namespace) -> int:
+    from app.core.pipeline import Settings, export_video
+
+    chroma = args.mode == "chroma"
+    settings = Settings(
+        matte_mode=args.mode,
+        chroma_color=_parse_color(args.chroma),
+        ai_model=args.model,
+        target_fps=args.fps,
+        align=args.align,
+        padding=args.padding,
+        pixelate=not args.no_pixelate,
+        target_height=args.height,
+        palette_colors=args.colors,
+        max_frames=args.max_frames,
+        spill_strength=85 if chroma else 80,
+        choke=2 if chroma else 1,
+        feather=1,
+    )
+
+    def progress(cur: int, total: int, msg: str) -> None:
+        print(f"[{cur}/{total}] {msg}", flush=True)
+
+    root = export_video(args.export, settings, args.out, progress=progress)
+    print(f"OK {root}")
+    return 0
+
+
+def run_gui() -> int:
+    from PySide6.QtWidgets import QApplication
+
+    from app.ui.main_window import MainWindow
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("视频抠像裁剪")
+    win = MainWindow()
+    win.show()
+    return app.exec()
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.export:
+        raise SystemExit(run_export(args))
+    raise SystemExit(run_gui())
+
+
+if __name__ == "__main__":
+    main()
