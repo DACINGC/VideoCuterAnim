@@ -3,6 +3,8 @@ __pycache__/
 .venv/
 venv/
 output/
+output_ai/
+Video/
 .models/
 *.egg-info/
 .idea/
