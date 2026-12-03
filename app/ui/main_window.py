@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -47,6 +48,13 @@ from PySide6.QtWidgets import (
 
 from app.core.ai_matte import MODELS, download_state, model_ready, model_spec
 from app.core.frames import BBox, composite_checker, magnify_pixels
+from app.core.profiles import (
+    clean_profile_name,
+    coerce_settings,
+    default_output_dir,
+    load_store,
+    save_store,
+)
 from app.core.pipeline import (
     Settings,
     export_video,
@@ -518,9 +526,18 @@ class MainWindow(QMainWindow):
         self._download_timer = QTimer(self)
         self._download_timer.timeout.connect(self._poll_download)
         self._download_timer.start(400)
+        self._store = load_store()
+        self._profile_timer = QTimer(self)
+        self._profile_timer.setSingleShot(True)
+        self._profile_timer.timeout.connect(self._persist_last)
 
         self._build_ui()
-        self._apply_preset("pixel")
+        if self._store.last:
+            self._apply_snapshot(self._store.last)
+            self._status("已恢复上次的设置。将视频拖入窗口，或点击打开")
+        else:
+            self._apply_preset("pixel")
+        self._persist_last()
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -621,6 +638,44 @@ class MainWindow(QMainWindow):
         preset_grid.addWidget(preset_note, 3, 0, 1, 2)
         v.addWidget(preset_box)
 
+        config_box = QGroupBox("设置配置")
+        config_l = QVBoxLayout(config_box)
+        self.profile_combo = QComboBox()
+        self.profile_combo.setPlaceholderText("选择已保存的配置")
+        self.profile_combo.setToolTip("选择一份以前保存的参数。选中后点「加载」才会写到下面。")
+        self.profile_combo.currentIndexChanged.connect(lambda _i: self._sync_profile_buttons())
+        config_l.addWidget(self.profile_combo)
+        config_row = QHBoxLayout()
+        self.profile_save_btn = QPushButton("保存")
+        self.profile_save_btn.setToolTip("把当前参数存成一份可以命名的配置")
+        self.profile_save_btn.clicked.connect(self._save_named_profile)
+        self.profile_load_btn = QPushButton("加载")
+        self.profile_load_btn.setToolTip("把列表里选中的配置写到下面的参数")
+        self.profile_load_btn.clicked.connect(self._load_named_profile)
+        config_row.addWidget(self.profile_save_btn)
+        config_row.addWidget(self.profile_load_btn)
+        config_l.addLayout(config_row)
+        config_row2 = QHBoxLayout()
+        self.profile_delete_btn = QPushButton("删除")
+        self.profile_delete_btn.setToolTip("删除列表里选中的配置")
+        self.profile_delete_btn.clicked.connect(self._delete_named_profile)
+        self.profile_reset_btn = QPushButton("恢复默认")
+        self.profile_reset_btn.setToolTip(
+            "回到推荐的像素角色参数。已保存的配置和导出目录会保留。"
+        )
+        self.profile_reset_btn.clicked.connect(self._restore_recommended)
+        config_row2.addWidget(self.profile_delete_btn)
+        config_row2.addWidget(self.profile_reset_btn)
+        config_l.addLayout(config_row2)
+        config_note = QLabel(
+            "关闭窗口会记住当前参数。保存后可以留下多份，下次从列表加载。恢复默认回到推荐的像素角色参数。"
+        )
+        config_note.setWordWrap(True)
+        config_note.setStyleSheet("color:#9aa0a8; font-weight:400;")
+        config_l.addWidget(config_note)
+        v.addWidget(config_box)
+        self._reload_profile_combo()
+
         video_g = QGroupBox("视频")
         vf = QVBoxLayout(video_g)
         open_btn = QPushButton("打开视频…")
@@ -719,9 +774,59 @@ class MainWindow(QMainWindow):
         edge_form.addRow("边缘收缩", self._spin_row(self.choke, self.choke_degree))
         mf.addLayout(edge_form)
         self.strip_green = QCheckBox("去除残留绿色")
-        self.strip_green.setToolTip("勾选后，把画面里仍偏绿的像素变成透明。角色身上的绿色也会一起去掉。")
+        self.strip_green.setToolTip(
+            "勾选后，按消除强度把偏绿的像素变成透明。强度越高，角色身上的绿色也越容易被去掉。"
+        )
+        self.strip_green.toggled.connect(self._sync_green_strength)
         mf.addWidget(self.strip_green)
+        self.green_strength = QSpinBox()
+        self.green_strength.setRange(0, 100)
+        self.green_strength.setValue(70)
+        self.green_degree = self._degree_label(
+            "0 只去掉很纯的绿。70 与以前勾选后的强度相同。100 会去掉所有偏绿的像素，灰色不会受影响。"
+        )
+        green_form = QFormLayout()
+        green_form.setContentsMargins(0, 0, 0, 0)
+        green_form.addRow("消除强度", self._spin_row(self.green_strength, self.green_degree))
+        mf.addLayout(green_form)
+        self._sync_green_strength()
         v.addWidget(self.matte_g)
+
+        noise_g = QGroupBox("消除噪点")
+        nf = QFormLayout(noise_g)
+        noise_note = QLabel("淡边和蒙版碎点作用在抠像上，会参与裁切。成片碎点和颜色强度作用在最终画面上。")
+        noise_note.setWordWrap(True)
+        noise_note.setStyleSheet("color:#9aa0a8; font-weight:400;")
+        nf.addRow(noise_note)
+        self.min_alpha = QSpinBox()
+        self.min_alpha.setRange(0, 128)
+        self.min_alpha.setValue(16)
+        self.min_alpha_degree = self._degree_label("低于这个透明度的像素会先变成全透明。数值越大，越淡的边缘越容易被清掉。")
+        self.despeckle = QSpinBox()
+        self.despeckle.setRange(0, 6)
+        self.despeckle.setValue(1)
+        self.despeckle_degree = self._degree_label(
+            "清掉抠像蒙版上的细碎点和小孔。0 关闭。1 与以前的默认清理相同。再加大会多吃掉一圈细边。"
+        )
+        self.denoise_pixels = QSpinBox()
+        self.denoise_pixels.setRange(0, 48)
+        self.denoise_pixels.setValue(0)
+        self.denoise_pixels_degree = self._degree_label(
+            "删掉最终画面上不超过这个像素数的孤立小块，并补上同样大小的封闭小孔。"
+            "0 关闭。1 只处理单像素。过大时，分开的细小部位也会被清掉。"
+        )
+        self.denoise_color = QSpinBox()
+        self.denoise_color.setRange(0, 100)
+        self.denoise_color.setValue(0)
+        self.denoise_color_degree = self._degree_label(
+            "把四周没有相近颜色、又和周围差很多的单点改成周围的颜色。"
+            "0 关闭。细线、棋盘格和成块的颜色会保留。单像素的高光也可能被改掉。"
+        )
+        nf.addRow("淡边阈值", self._spin_row(self.min_alpha, self.min_alpha_degree))
+        nf.addRow("蒙版碎点", self._spin_row(self.despeckle, self.despeckle_degree))
+        nf.addRow("成片碎点", self._spin_row(self.denoise_pixels, self.denoise_pixels_degree))
+        nf.addRow("颜色强度", self._spin_row(self.denoise_color, self.denoise_color_degree))
+        v.addWidget(noise_g)
 
         crop_g = QGroupBox("裁切与对齐")
         cf = QFormLayout(crop_g)
@@ -840,7 +945,7 @@ class MainWindow(QMainWindow):
         exp_g = QGroupBox("导出")
         ef = QVBoxLayout(exp_g)
         dir_row = QHBoxLayout()
-        self.out_dir = QLineEdit(str(Path(__file__).resolve().parents[2] / "output"))
+        self.out_dir = QLineEdit(default_output_dir())
         browse = QPushButton("…")
         browse.setFixedWidth(36)
         browse.clicked.connect(self._browse_out)
@@ -874,6 +979,11 @@ class MainWindow(QMainWindow):
             self.spill,
             self.choke,
             self.strip_green,
+            self.green_strength,
+            self.min_alpha,
+            self.despeckle,
+            self.denoise_pixels,
+            self.denoise_color,
             self.manual_key,
             self.align,
             self.padding,
@@ -898,9 +1008,46 @@ class MainWindow(QMainWindow):
         self._track_degree(self.feather, self.feather_degree, 0, 1)
         self._track_degree(self.spill, self.spill_degree, 45, 82)
         self._track_degree(self.choke, self.choke_degree, 0, 1)
+        self._track_degree(self.green_strength, self.green_degree, 40, 75)
+        self._track_degree(self.min_alpha, self.min_alpha_degree, 8, 24)
+        self._track_degree(self.despeckle, self.despeckle_degree, 0, 1)
+        self._track_degree(self.denoise_pixels, self.denoise_pixels_degree, 0, 8)
+        self._track_degree(self.denoise_color, self.denoise_color_degree, 0, 40)
         self._track_degree(self.fps, self.fps_degree, 8, 15)
         self._track_degree(self.target_h, self.height_degree, 48, 128, invert=True)
         self._track_degree(self.colors, self.color_degree, 16, 24, invert=True)
+        for widget in (
+            self.hue_tol,
+            self.sat_tol,
+            self.val_tol,
+            self.feather,
+            self.spill,
+            self.choke,
+            self.strip_green,
+            self.green_strength,
+            self.min_alpha,
+            self.despeckle,
+            self.denoise_pixels,
+            self.denoise_color,
+            self.manual_key,
+            self.align,
+            self.padding,
+            self.pixelate,
+            self.target_h,
+            self.colors,
+            self.hard_alpha,
+            self.outline,
+            self.outline_width,
+            self.outline_opacity,
+            self.outline_gradient,
+            self.fps,
+            self.frame_scale,
+            self.export_gif,
+            self.out_dir,
+            self.loop_chk,
+            self.model_combo,
+        ):
+            self._watch_profile(widget)
         return panel
 
     def _status(self, text: str) -> None:
@@ -951,6 +1098,7 @@ class MainWindow(QMainWindow):
             return
         self._outline = (color.red(), color.green(), color.blue())
         self._update_outline_swatch()
+        self._touch_profiles()
         self._schedule_preview()
 
     def _update_swatch(self) -> None:
@@ -958,6 +1106,9 @@ class MainWindow(QMainWindow):
         self.swatch.setStyleSheet(
             f"background: rgb({r},{g},{b}); border: 1px solid #888; border-radius: 4px;"
         )
+
+    def _sync_green_strength(self, *_args) -> None:
+        self.green_strength.setEnabled(self.strip_green.isChecked())
 
     def _degree_label(self, tip: str) -> QLabel:
         label = QLabel("标准")
@@ -1017,6 +1168,237 @@ class MainWindow(QMainWindow):
         }
         return tips.get(name, "")
 
+    def _watch_profile(self, widget: QWidget) -> None:
+        if isinstance(widget, QComboBox):
+            widget.currentIndexChanged.connect(lambda _i: self._touch_profiles())
+        elif isinstance(widget, QCheckBox):
+            widget.toggled.connect(lambda _v: self._touch_profiles())
+        elif isinstance(widget, QLineEdit):
+            widget.textChanged.connect(lambda _t: self._touch_profiles())
+        else:
+            widget.valueChanged.connect(lambda _v: self._touch_profiles())
+
+    def _touch_profiles(self, *_args) -> None:
+        timer = getattr(self, "_profile_timer", None)
+        if timer is not None:
+            timer.start(700)
+
+    def _capture_snapshot(self) -> dict[str, object]:
+        return {
+            "mode": "chroma" if self.btn_chroma.isChecked() else "ai",
+            "model": str(self.model_combo.currentData() or "isnet-anime"),
+            "chroma": [int(channel) for channel in self._chroma],
+            "hue": self.hue_tol.value(),
+            "sat": self.sat_tol.value(),
+            "val": self.val_tol.value(),
+            "feather": self.feather.value(),
+            "spill": self.spill.value(),
+            "choke": self.choke.value(),
+            "fps": float(self.fps.value()),
+            "align": str(self.align.currentData() or "keep_position"),
+            "padding": self.padding.value(),
+            "pixelate": self.pixelate.isChecked(),
+            "height": self.target_h.value(),
+            "colors": self.colors.value(),
+            "hard_alpha": self.hard_alpha.isChecked(),
+            "manual_key": self.manual_key.isChecked(),
+            "strip_green": self.strip_green.isChecked(),
+            "strip_green_strength": self.green_strength.value(),
+            "min_alpha": self.min_alpha.value(),
+            "despeckle": self.despeckle.value(),
+            "denoise_pixels": self.denoise_pixels.value(),
+            "denoise_color": self.denoise_color.value(),
+            "frame_scale": self.frame_scale.value(),
+            "outline": self.outline.isChecked(),
+            "outline_color": [int(channel) for channel in self._outline],
+            "outline_width": float(self.outline_width.value()),
+            "outline_opacity": float(self.outline_opacity.value()),
+            "outline_gradient": float(self.outline_gradient.value()),
+            "export_gif": self.export_gif.isChecked(),
+            "loop": self.loop_chk.isChecked(),
+            "out_dir": self.out_dir.text().strip(),
+        }
+
+    def _apply_snapshot(self, raw: dict[str, object]) -> None:
+        snap = coerce_settings(raw)
+        if snap is None:
+            return
+        self._chroma = tuple(int(channel) for channel in snap["chroma"])  # type: ignore[arg-type]
+        self._outline = tuple(int(channel) for channel in snap["outline_color"])  # type: ignore[arg-type]
+        self._update_swatch()
+        self._update_outline_swatch()
+        if snap["mode"] == "chroma":
+            self.btn_chroma.setChecked(True)
+        else:
+            self.btn_ai.setChecked(True)
+        model = str(snap["model"])
+        if self.model_combo.findData(model) < 0:
+            model = "isnet-anime"
+        self._select_model(model)
+        self.hue_tol.setValue(int(snap["hue"]))  # type: ignore[arg-type]
+        self.sat_tol.setValue(int(snap["sat"]))  # type: ignore[arg-type]
+        self.val_tol.setValue(int(snap["val"]))  # type: ignore[arg-type]
+        self.feather.setValue(int(snap["feather"]))  # type: ignore[arg-type]
+        self.spill.setValue(int(snap["spill"]))  # type: ignore[arg-type]
+        self.choke.setValue(int(snap["choke"]))  # type: ignore[arg-type]
+        self.fps.setValue(float(snap["fps"]))  # type: ignore[arg-type]
+        align_index = self.align.findData(snap["align"])
+        if align_index >= 0:
+            self.align.setCurrentIndex(align_index)
+        self.padding.setValue(int(snap["padding"]))  # type: ignore[arg-type]
+        self.pixelate.setChecked(bool(snap["pixelate"]))
+        self.target_h.setValue(int(snap["height"]))  # type: ignore[arg-type]
+        self.colors.setValue(int(snap["colors"]))  # type: ignore[arg-type]
+        self.hard_alpha.setChecked(bool(snap["hard_alpha"]))
+        self.manual_key.setChecked(bool(snap["manual_key"]))
+        self.strip_green.setChecked(bool(snap["strip_green"]))
+        self.green_strength.setValue(int(snap["strip_green_strength"]))  # type: ignore[arg-type]
+        self.min_alpha.setValue(int(snap["min_alpha"]))  # type: ignore[arg-type]
+        self.despeckle.setValue(int(snap["despeckle"]))  # type: ignore[arg-type]
+        self.denoise_pixels.setValue(int(snap["denoise_pixels"]))  # type: ignore[arg-type]
+        self.denoise_color.setValue(int(snap["denoise_color"]))  # type: ignore[arg-type]
+        self.frame_scale.setValue(int(snap["frame_scale"]))  # type: ignore[arg-type]
+        self.outline.setChecked(bool(snap["outline"]))
+        self.outline_width.setValue(float(snap["outline_width"]))  # type: ignore[arg-type]
+        self.outline_opacity.setValue(float(snap["outline_opacity"]))  # type: ignore[arg-type]
+        self.outline_gradient.setValue(float(snap["outline_gradient"]))  # type: ignore[arg-type]
+        self.export_gif.setChecked(bool(snap["export_gif"]))
+        self.loop_chk.setChecked(bool(snap["loop"]))
+        self.out_dir.setText(str(snap["out_dir"]))
+        self._sync_green_strength()
+        self._on_mode()
+
+    def _persist_last(self) -> bool:
+        try:
+            self._store.last = self._capture_snapshot()
+            save_store(self._store)
+        except OSError:
+            self._status("当前设置没能保存到磁盘")
+            return False
+        return True
+
+    def _reload_profile_combo(self, select: str | None = None) -> None:
+        box = self.profile_combo
+        box.blockSignals(True)
+        box.clear()
+        for name in self._store.names():
+            box.addItem(name, name)
+        if select:
+            index = box.findData(select)
+            box.setCurrentIndex(index if index >= 0 else -1)
+        else:
+            box.setCurrentIndex(-1)
+        box.blockSignals(False)
+        self._sync_profile_buttons()
+
+    def _sync_profile_buttons(self, *_args) -> None:
+        selected = self.profile_combo.currentData()
+        has_profile = isinstance(selected, str) and bool(selected)
+        self.profile_load_btn.setEnabled(has_profile)
+        self.profile_delete_btn.setEnabled(has_profile)
+
+    def _save_named_profile(self) -> None:
+        current = self.profile_combo.currentData()
+        suggested = current if isinstance(current, str) else ""
+        name, ok = QInputDialog.getText(self, "保存设置", "配置名称：", text=suggested)
+        if not ok:
+            return
+        if not str(name).strip():
+            QMessageBox.warning(self, "保存设置", "请填写名称。")
+            return
+        if len(str(name).strip()) > 40:
+            QMessageBox.warning(self, "保存设置", "名称最多 40 个字。")
+            return
+        clean = clean_profile_name(name)
+        if clean is None:
+            QMessageBox.warning(self, "保存设置", "名称里不要使用 \\ / : * ? \" < > | 。")
+            return
+        if self._store.get(clean) is not None:
+            answer = QMessageBox.question(
+                self,
+                "保存设置",
+                f"「{clean}」已经存在，要覆盖吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._store_named_profile(clean)
+
+    def _store_named_profile(self, name: str) -> None:
+        previous = self._store.get(name)
+        self._store.put(name, self._capture_snapshot())
+        if not self._persist_last():
+            if previous is None:
+                self._store.remove(name)
+            else:
+                self._store.put(name, previous)
+            return
+        self._reload_profile_combo(name)
+        self._status(f"已保存配置「{name}」")
+
+    def _load_named_profile(self) -> None:
+        name = self.profile_combo.currentData()
+        if not isinstance(name, str) or not name:
+            self._status("先在列表里选择一个配置")
+            return
+        settings = self._store.get(name)
+        if settings is None:
+            self._status("这份配置已经不在了")
+            self._reload_profile_combo()
+            return
+        self._apply_snapshot(settings)
+        if self._persist_last():
+            self._status(f"已加载配置「{name}」")
+
+    def _delete_named_profile(self) -> None:
+        name = self.profile_combo.currentData()
+        if not isinstance(name, str) or not name:
+            self._status("先在列表里选择一个配置")
+            return
+        answer = QMessageBox.question(
+            self,
+            "删除配置",
+            f"删除配置「{name}」？当前参数不会改。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        previous = self._store.get(name)
+        self._store.remove(name)
+        if not self._persist_last():
+            if previous is not None:
+                self._store.put(name, previous)
+            return
+        self._reload_profile_combo()
+        self._status(f"已删除配置「{name}」")
+
+    def _restore_recommended(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "恢复默认",
+            "要把当前参数恢复成推荐的像素角色设置吗？\n已保存的配置和导出目录会保留。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._apply_recommended()
+
+    def _apply_recommended(self) -> None:
+        kept_dir = self.out_dir.text()
+        self._chroma = (0, 177, 64)
+        self._update_swatch()
+        self._apply_preset("pixel")
+        self.export_gif.setChecked(True)
+        self.loop_chk.setChecked(True)
+        self.out_dir.setText(kept_dir)
+        self.profile_combo.setCurrentIndex(-1)
+        self._sync_profile_buttons()
+        if self._persist_last():
+            self._status("已恢复推荐设置：像素角色")
+
     def _select_model(self, model_id: str) -> None:
         idx = self.model_combo.findData(model_id)
         if idx >= 0:
@@ -1062,6 +1444,11 @@ class MainWindow(QMainWindow):
         )
         self.manual_key.setChecked(False)
         self.strip_green.setChecked(False)
+        self.green_strength.setValue(70)
+        self.min_alpha.setValue(16)
+        self.despeckle.setValue(1)
+        self.denoise_pixels.setValue(0)
+        self.denoise_color.setValue(0)
         self.outline.setChecked(False)
         self.outline_width.setValue(2)
         self.outline_opacity.setValue(100)
@@ -1104,6 +1491,7 @@ class MainWindow(QMainWindow):
         self.color_caption.setText("幕布取色" if chroma else "溢色参考色")
         self.matte_g.setTitle("抠像 · 色键" if chroma else "抠像 · AI")
         self._refresh_mode_banner()
+        self._touch_profiles()
         self._schedule_preview()
 
     def _refresh_mode_banner(self) -> None:
@@ -1146,6 +1534,7 @@ class MainWindow(QMainWindow):
         if color.isValid():
             self._chroma = (color.red(), color.green(), color.blue())
             self._update_swatch()
+            self._touch_profiles()
             self._schedule_preview()
 
     def _on_color_picked(self, r: int, g: int, b: int) -> None:
@@ -1153,6 +1542,7 @@ class MainWindow(QMainWindow):
         self._update_swatch()
         self.pick_btn.setChecked(False)
         self._status(f"已取色 RGB({r}, {g}, {b})")
+        self._touch_profiles()
         self._schedule_preview()
 
     def _toggle_crop(self, on: bool) -> None:
@@ -1254,6 +1644,11 @@ class MainWindow(QMainWindow):
             spill_strength=self.spill.value(),
             choke=self.choke.value(),
             strip_green=self.strip_green.isChecked(),
+            strip_green_strength=self.green_strength.value(),
+            min_alpha=self.min_alpha.value(),
+            despeckle=self.despeckle.value(),
+            denoise_pixels=self.denoise_pixels.value(),
+            denoise_color=self.denoise_color.value(),
             manual_key=self.manual_key.isChecked(),
             ai_model=str(self.model_combo.currentData() or "isnet-anime"),
             target_fps=float(self.fps.value()),
@@ -1288,6 +1683,7 @@ class MainWindow(QMainWindow):
             settings.spill_strength,
             settings.choke,
             settings.strip_green,
+            settings.strip_green_strength if settings.strip_green else 0,
             settings.ai_model,
             settings.crop_rect,
             settings.align,
@@ -1304,6 +1700,8 @@ class MainWindow(QMainWindow):
             settings.outline_gradient,
             settings.min_alpha,
             settings.despeckle,
+            settings.denoise_pixels,
+            settings.denoise_color,
         )
 
     def _schedule_preview(self) -> None:
@@ -1396,6 +1794,7 @@ class MainWindow(QMainWindow):
             settings.spill_strength,
             settings.choke,
             settings.strip_green,
+            settings.strip_green_strength if settings.strip_green else 0,
             settings.ai_model,
             settings.crop_rect,
             settings.align,
@@ -1675,6 +2074,12 @@ class MainWindow(QMainWindow):
             self._set_playing(False)
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
+        try:
+            if getattr(self, "_profile_timer", None) is not None:
+                self._profile_timer.stop()
+            self._persist_last()
+        except Exception:
+            pass
         self._set_playing(False)
         if self._layout_worker and self._layout_worker.isRunning():
             self._layout_worker.cancel()

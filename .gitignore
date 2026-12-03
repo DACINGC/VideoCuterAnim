@@ -9,3 +9,4 @@ Video/
 *.egg-info/
 .idea/
 .vscode/
+.settings/

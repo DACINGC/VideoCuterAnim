@@ -123,11 +123,30 @@ def suppress_spill(
     return out
 
 
-def remove_green_pixels(rgba: np.ndarray, margin: int = 12, min_green: int = 30) -> np.ndarray:
-    """把仍然偏绿的像素直接变成透明，清掉处理后留下的绿幕。"""
+def green_removal_limits(strength: int) -> tuple[int, int]:
+    """把 0–100 的消除强度换成 (绿比红蓝至少高出多少, 绿色通道下限)。
+
+    70 与原来的固定阈值相同：高出 12，且绿色通道至少 30。
+    0 只处理很纯的绿，100 会处理所有绿色明显占优的像素。灰色不会被去掉。
+    """
+    level = float(np.clip(int(strength), 0, 100))
+    if level <= 70:
+        t = level / 70.0
+        margin = int(round(36 + (12 - 36) * t))
+        min_green = int(round(80 + (30 - 80) * t))
+    else:
+        t = (level - 70) / 30.0
+        margin = int(round(12 + (1 - 12) * t))
+        min_green = int(round(30 + (6 - 30) * t))
+    return margin, min_green
+
+
+def remove_green_pixels(rgba: np.ndarray, strength: int = 70) -> np.ndarray:
+    """按强度把仍然偏绿的像素变成透明。"""
     out = np.array(rgba, dtype=np.uint8, copy=True)
     if out.size == 0 or out.shape[2] != 4:
         return out
+    margin, min_green = green_removal_limits(strength)
     red = out[:, :, 0].astype(np.int16)
     green = out[:, :, 1].astype(np.int16)
     blue = out[:, :, 2].astype(np.int16)

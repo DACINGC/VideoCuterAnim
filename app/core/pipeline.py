@@ -27,6 +27,7 @@ from app.core.frames import (
     feather_alpha,
     opaque_bbox,
     add_outline,
+    denoise_sprite,
     fit_export_height,
     pixelate_rgba,
     place_on_canvas,
@@ -60,6 +61,9 @@ class Settings:
     spill_strength: int = 80
     choke: int = 1
     strip_green: bool = False
+    strip_green_strength: int = 70
+    denoise_pixels: int = 0
+    denoise_color: int = 0
     frame_scale: int = 100
     outline: bool = False
     outline_color: tuple[int, int, int] = (0, 0, 0)
@@ -93,9 +97,13 @@ def matte_frame(bgr: np.ndarray, settings: Settings) -> tuple[np.ndarray, tuple[
         rgba = ai_matte(cropped, settings.ai_model)
     rgba = suppress_spill(rgba, key, settings.spill_strength, settings.choke)
     rgba = feather_alpha(rgba, settings.feather)
-    rgba = clean_alpha(rgba, settings.min_alpha, settings.despeckle)
+    rgba = clean_alpha(
+        rgba,
+        int(np.clip(settings.min_alpha, 0, 128)),
+        int(np.clip(settings.despeckle, 0, 6)),
+    )
     if settings.strip_green:
-        rgba = remove_green_pixels(rgba)
+        rgba = remove_green_pixels(rgba, settings.strip_green_strength)
     return rgba, key
 
 
@@ -164,8 +172,13 @@ def style_placed(
         image = fit_export_height(placed, height, False)
     else:
         image = placed
+    image = denoise_sprite(
+        image,
+        int(np.clip(settings.denoise_pixels, 0, 48)),
+        settings.denoise_color,
+    )
     if settings.strip_green:
-        image = remove_green_pixels(image)
+        image = remove_green_pixels(image, settings.strip_green_strength)
     if settings.outline:
         image = add_outline(
             image,

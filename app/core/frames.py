@@ -50,6 +50,118 @@ def clean_alpha(
     return out
 
 
+def denoise_sprite(
+    rgba: np.ndarray,
+    max_area: int = 0,
+    color_strength: int = 0,
+) -> np.ndarray:
+    """清掉成片上的小碎点和孤立色点。两个参数都是 0 时原样返回。"""
+    max_area = int(max(0, max_area))
+    color_strength = int(np.clip(color_strength, 0, 100))
+    if rgba.size == 0 or (max_area <= 0 and color_strength <= 0):
+        return rgba
+    out = remove_speckles(rgba, max_area) if max_area > 0 else rgba
+    if color_strength > 0:
+        out = denoise_colors(out, color_strength)
+    return out
+
+
+def remove_speckles(rgba: np.ndarray, max_area: int) -> np.ndarray:
+    """删掉不超过 max_area 的孤立实心块，并补上同样大小、不贴边的小孔。
+
+    最大的那块实心区域会保留，避免强度开得很大时把角色整块清掉。
+    """
+    max_area = int(max_area)
+    if max_area <= 0 or rgba.size == 0 or rgba.ndim != 3 or rgba.shape[2] != 4:
+        return rgba
+    out = np.array(rgba, dtype=np.uint8, copy=True)
+    opaque = (out[:, :, 3] > 0).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(opaque, connectivity=8)
+    if count > 2:
+        largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        small = np.zeros(count, dtype=bool)
+        areas = stats[:, cv2.CC_STAT_AREA]
+        for index in range(1, count):
+            if index != largest and int(areas[index]) <= max_area:
+                small[index] = True
+        if np.any(small):
+            out[small[labels]] = 0
+
+    opaque = (out[:, :, 3] > 0).astype(np.uint8)
+    holes = (opaque == 0).astype(np.uint8)
+    height, width = opaque.shape
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(holes, connectivity=4)
+    if count <= 1:
+        return out
+    kernel = np.ones((3, 3), np.uint8)
+    for index in range(1, count):
+        area = int(stats[index, cv2.CC_STAT_AREA])
+        if area <= 0 or area > max_area:
+            continue
+        x = int(stats[index, cv2.CC_STAT_LEFT])
+        y = int(stats[index, cv2.CC_STAT_TOP])
+        box_w = int(stats[index, cv2.CC_STAT_WIDTH])
+        box_h = int(stats[index, cv2.CC_STAT_HEIGHT])
+        if x <= 0 or y <= 0 or x + box_w >= width or y + box_h >= height:
+            continue
+        x0, y0 = max(0, x - 1), max(0, y - 1)
+        x1, y1 = min(width, x + box_w + 1), min(height, y + box_h + 1)
+        window = labels[y0:y1, x0:x1]
+        hole = window == index
+        patch = out[y0:y1, x0:x1]
+        ring = cv2.dilate(hole.astype(np.uint8), kernel, iterations=1).astype(bool)
+        ring &= patch[:, :, 3] > 0
+        if not np.any(ring):
+            continue
+        color = np.median(patch[ring][:, :3].astype(np.float32), axis=0)
+        patch[hole, :3] = np.clip(np.rint(color), 0, 255).astype(np.uint8)
+        patch[hole, 3] = 255
+    return out
+
+
+def denoise_colors(rgba: np.ndarray, strength: int) -> np.ndarray:
+    """把四周没有相近颜色、又和周围差很多的单点改成周围的颜色。
+
+    斜向或直线上连成一串的像素会保留，所以棋盘格、细线和色块边缘不会被抹平。
+    """
+    strength = int(np.clip(strength, 0, 100))
+    if strength <= 0 or rgba.size == 0 or rgba.ndim != 3 or rgba.shape[2] != 4:
+        return rgba
+    thresh = 100.0 - 80.0 * (strength / 100.0)
+    tolerance = 16
+    out = np.array(rgba, dtype=np.uint8, copy=True)
+    rgb = out[:, :, :3].astype(np.int16)
+    alpha = out[:, :, 3] > 0
+    height, width = alpha.shape
+    same = np.zeros((height, width), np.int16)
+    count = np.zeros((height, width), np.int16)
+    sum_rgb = np.zeros((height, width, 3), np.int32)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dx == 0 and dy == 0:
+                continue
+            y_dst = slice(max(0, -dy), height - max(0, dy))
+            x_dst = slice(max(0, -dx), width - max(0, dx))
+            y_src = slice(max(0, dy), height - max(0, -dy))
+            x_src = slice(max(0, dx), width - max(0, -dx))
+            neighbor = np.zeros_like(rgb)
+            neighbor_a = np.zeros((height, width), dtype=bool)
+            neighbor[y_dst, x_dst] = rgb[y_src, x_src]
+            neighbor_a[y_dst, x_dst] = alpha[y_src, x_src]
+            both = alpha & neighbor_a
+            count += both
+            sum_rgb += neighbor * both[:, :, None]
+            diff = np.max(np.abs(rgb - neighbor), axis=2)
+            same += both & (diff <= tolerance)
+    valid = alpha & (same == 0) & (count >= 1)
+    mean = sum_rgb / np.maximum(count, 1)[:, :, None]
+    dist = np.sqrt(np.sum((rgb.astype(np.float32) - mean) ** 2, axis=2))
+    replace = valid & (dist >= thresh)
+    if np.any(replace):
+        out[replace, :3] = np.clip(np.rint(mean[replace]), 0, 255).astype(np.uint8)
+    return out
+
+
 def opaque_bbox(rgba: np.ndarray, threshold: int = 8) -> BBox | None:
     ys, xs = np.where(rgba[:, :, 3] >= threshold)
     if xs.size == 0:

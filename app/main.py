@@ -32,7 +32,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="isnet-anime", help="AI 模型 id")
     p.add_argument("--padding", type=int, default=4)
     p.add_argument("--no-gif", action="store_true", help="不导出 GIF")
-    p.add_argument("--strip-green", action="store_true", help="去掉残留的绿色像素")
+    p.add_argument("--strip-green", action="store_true", help="去掉偏绿的像素")
+    p.add_argument(
+        "--strip-green-strength",
+        type=int,
+        default=70,
+        help="去绿强度 0-100，70 为原先的固定强度",
+    )
+    p.add_argument("--min-alpha", type=int, default=16, help="低于该透明度的像素先变透明")
+    p.add_argument("--denoise-mask", type=int, default=1, help="蒙版碎点清理 0-6")
+    p.add_argument(
+        "--denoise-pixels",
+        type=int,
+        default=0,
+        help="成片上清除的最大噪点像素数，0 为关闭",
+    )
+    p.add_argument("--denoise-color", type=int, default=0, help="颜色噪点强度 0-100")
     p.add_argument("--frame-scale", type=int, default=100, help="每帧等比缩放百分比")
     p.add_argument("--outline", action="store_true", help="为角色加外侧描边")
     p.add_argument("--outline-color", default="000000", help="描边颜色 RRGGBB")
@@ -62,6 +77,11 @@ def run_export(args: argparse.Namespace) -> int:
         feather=1,
         export_gif=not args.no_gif,
         strip_green=args.strip_green,
+        strip_green_strength=args.strip_green_strength,
+        min_alpha=args.min_alpha,
+        despeckle=args.denoise_mask,
+        denoise_pixels=args.denoise_pixels,
+        denoise_color=args.denoise_color,
         frame_scale=args.frame_scale,
         outline=args.outline,
         outline_color=_parse_color(args.outline_color),
