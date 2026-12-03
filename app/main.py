@@ -33,6 +33,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--padding", type=int, default=4)
     p.add_argument("--no-gif", action="store_true", help="不导出 GIF")
     p.add_argument("--strip-green", action="store_true", help="去掉残留的绿色像素")
+    p.add_argument("--frame-scale", type=int, default=100, help="每帧等比缩放百分比")
+    p.add_argument("--outline", action="store_true", help="为角色加外侧描边")
+    p.add_argument("--outline-color", default="000000", help="描边颜色 RRGGBB")
+    p.add_argument("--outline-width", type=float, default=2.0)
+    p.add_argument("--outline-opacity", type=float, default=100.0)
+    p.add_argument("--outline-gradient", type=float, default=70.0)
     return p
 
 
@@ -56,6 +62,12 @@ def run_export(args: argparse.Namespace) -> int:
         feather=1,
         export_gif=not args.no_gif,
         strip_green=args.strip_green,
+        frame_scale=args.frame_scale,
+        outline=args.outline,
+        outline_color=_parse_color(args.outline_color),
+        outline_width=args.outline_width,
+        outline_opacity=args.outline_opacity,
+        outline_gradient=args.outline_gradient,
     )
 
     def progress(cur: int, total: int, msg: str) -> None:

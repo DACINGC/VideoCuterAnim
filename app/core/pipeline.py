@@ -26,6 +26,8 @@ from app.core.frames import (
     clean_alpha,
     feather_alpha,
     opaque_bbox,
+    add_outline,
+    fit_export_height,
     pixelate_rgba,
     place_on_canvas,
     resize_max,
@@ -58,6 +60,12 @@ class Settings:
     spill_strength: int = 80
     choke: int = 1
     strip_green: bool = False
+    frame_scale: int = 100
+    outline: bool = False
+    outline_color: tuple[int, int, int] = (0, 0, 0)
+    outline_width: float = 2.0
+    outline_opacity: float = 100.0
+    outline_gradient: float = 70.0
     manual_key: bool = False
     export_gif: bool = True
     max_frames: int = 0
@@ -104,17 +112,7 @@ def compose_frames(
         canvas = place_on_canvas(
             matte, bbox, cw, ch, settings.align, settings.padding, union
         )
-        if settings.pixelate:
-            canvas = pixelate_rgba(
-                canvas,
-                settings.target_height,
-                settings.palette_colors,
-                settings.hard_alpha,
-            )
-            canvas = suppress_spill(canvas, key, settings.spill_strength, 0)
-        if settings.strip_green:
-            canvas = remove_green_pixels(canvas)
-        placed.append(canvas)
+        placed.append(style_placed(canvas, key, settings))
     return placed
 
 
@@ -123,8 +121,8 @@ def process_single(
     settings: Settings,
     canvas_wh: tuple[int, int] | None = None,
     union: BBox | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """返回 (抠像RGBA, 统一画布, 像素化或画布)。"""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int]]:
+    """返回 (抠像RGBA, 裁切后的原分辨率, 最终画面, 幕布色)。"""
     rgba, key = matte_frame(bgr, settings)
     bbox = opaque_bbox(rgba)
     h, w = rgba.shape[:2]
@@ -135,19 +133,48 @@ def process_single(
     placed = place_on_canvas(
         rgba, bbox, cw, ch, settings.align, settings.padding, union
     )
+    return rgba, placed, style_placed(placed, key, settings), key
+
+
+def output_height(source_height: int, settings: Settings) -> int:
+    """按缩放比例得到这一帧的目标高度。100% 就是当前处理结果的大小。"""
     if settings.pixelate:
-        pix = pixelate_rgba(
+        base = settings.target_height if settings.target_height > 0 else source_height
+    else:
+        base = source_height
+    return max(1, int(round(base * max(settings.frame_scale, 1) / 100)))
+
+
+def style_placed(
+    placed: np.ndarray,
+    key: tuple[int, int, int],
+    settings: Settings,
+) -> np.ndarray:
+    """从已经裁好的一帧生成最终画面。改缩放时只走这一步，不用重新抠像。"""
+    height = output_height(placed.shape[0], settings)
+    if settings.pixelate:
+        image = pixelate_rgba(
             placed,
-            settings.target_height,
+            height,
             settings.palette_colors,
             settings.hard_alpha,
         )
-        pix = suppress_spill(pix, key, settings.spill_strength, 0)
+        image = suppress_spill(image, key, settings.spill_strength, 0)
+    elif height != placed.shape[0]:
+        image = fit_export_height(placed, height, False)
     else:
-        pix = placed
+        image = placed
     if settings.strip_green:
-        pix = remove_green_pixels(pix)
-    return rgba, placed, pix
+        image = remove_green_pixels(image)
+    if settings.outline:
+        image = add_outline(
+            image,
+            settings.outline_color,
+            settings.outline_width,
+            settings.outline_opacity,
+            settings.outline_gradient,
+        )
+    return image
 
 
 def export_video(
@@ -241,11 +268,29 @@ def measure_layout(
     source = VideoSource(video_path)
     try:
         indices = source.sample_indices(settings.target_fps, settings.max_frames)
-        mattes, _keys = _read_mattes(
-            source, indices, settings, cancelled, report, len(indices), "统一裁切"
-        )
-        fh, fw = mattes[0].shape[:2]
-        bboxes = [opaque_bbox(m) for m in mattes]
+        bboxes: list[BBox | None] = []
+        fw = fh = 0
+        total = len(indices)
+
+        def take(i: int, bgr: np.ndarray) -> None:
+            nonlocal fw, fh
+            report(i, total, f"统一裁切 {i + 1}/{total}")
+            rgba, _key = matte_frame(bgr, settings)
+            fh, fw = rgba.shape[:2]
+            bboxes.append(opaque_bbox(rgba))
+
+        for i, (_idx, bgr) in enumerate(source.iter_sampled(indices)):
+            if cancelled():
+                raise InterruptedError("已取消")
+            take(i, bgr)
+        if len(bboxes) != len(indices):
+            bboxes.clear()
+            for i, idx in enumerate(indices):
+                if cancelled():
+                    raise InterruptedError("已取消")
+                take(i, source.read_frame(idx))
+        if not bboxes:
+            raise RuntimeError("没有读到任何帧")
         cw, ch, union = canvas_spec(bboxes, settings.padding, settings.align, (fw, fh))
         return (cw, ch), union
     finally:

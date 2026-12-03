@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Event
 
 import numpy as np
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -18,6 +18,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QAbstractSpinBox,
+    QApplication,
     QCheckBox,
     QColorDialog,
     QComboBox,
@@ -51,6 +53,7 @@ from app.core.pipeline import (
     measure_layout,
     process_single,
     render_preview,
+    style_placed,
 )
 from app.core.reader import VideoSource
 
@@ -89,9 +92,44 @@ QPushButton#modeAi:checked {
 QPushButton#modeChroma:checked {
     background: #1f8a4c; color: white; border: 2px solid #7dffb2;
 }
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+QLineEdit, QComboBox {
     background: #2b2e33; border: 1px solid #454a52; border-radius: 4px;
     padding: 4px 6px; color: #f0f0f2; min-height: 22px;
+}
+QSpinBox, QDoubleSpinBox {
+    background: #2b2e33; border: 1px solid #454a52; border-radius: 4px;
+    padding: 2px 20px 2px 6px; color: #f0f0f2; min-height: 24px;
+}
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 18px;
+    border-left: 1px solid #454a52;
+    background: #3a404a;
+}
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 18px;
+    border-left: 1px solid #454a52;
+    border-top: 1px solid #454a52;
+    background: #3a404a;
+}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background: #4d586a;
+}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    width: 0; height: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-bottom: 5px solid #d5d7dc;
+}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    width: 0; height: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid #d5d7dc;
 }
 QSlider::groove:horizontal { height: 6px; background: #3a3d42; border-radius: 3px; }
 QSlider::handle:horizontal {
@@ -107,16 +145,69 @@ QStatusBar { background: #18191c; color: #aaa; }
 """
 
 
+class PanelInputGuard(QObject):
+    """滚轮只滚动设置栏。在数字上按住左右拖可以改值。"""
+
+    def __init__(self, scroll: QScrollArea) -> None:
+        super().__init__(scroll)
+        self._scroll = scroll
+        self._drag: QAbstractSpinBox | None = None
+        self._origin_x = 0.0
+        self._origin_value = 0.0
+        self._dragging = False
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: ANN001
+        kind = event.type()
+        if kind == QEvent.Type.Wheel and isinstance(watched, (QAbstractSpinBox, QComboBox, QSlider)):
+            QApplication.sendEvent(self._scroll.viewport(), event)
+            return True
+        if not isinstance(watched, QAbstractSpinBox):
+            return False
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            if event.position().x() >= watched.width() - 20:
+                return False
+            self._drag = watched
+            self._origin_x = event.globalPosition().x()
+            self._origin_value = float(watched.value())
+            self._dragging = False
+            return False
+        if (
+            kind == QEvent.Type.MouseMove
+            and self._drag is watched
+            and event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            delta = event.globalPosition().x() - self._origin_x
+            if abs(delta) < 5:
+                return False
+            self._dragging = True
+            step = float(watched.singleStep()) or 1.0
+            watched.setValue(self._origin_value + (delta / 8.0) * step)
+            return True
+        if kind == QEvent.Type.MouseButtonRelease and self._drag is watched:
+            consumed = self._dragging
+            self._drag = None
+            self._dragging = False
+            return consumed
+        return False
+
+
 def numpy_to_qimage(arr: np.ndarray) -> QImage:
+    """转成 Qt 自己持有的图。RGB 行宽不对齐时，Windows 上直接绘制会闪退。"""
     arr = np.ascontiguousarray(arr)
     h, w = arr.shape[:2]
     if arr.ndim == 2:
-        img = QImage(arr.data, w, h, w, QImage.Format.Format_Grayscale8)
-    elif arr.shape[2] == 4:
-        img = QImage(arr.data, w, h, w * 4, QImage.Format.Format_RGBA8888)
+        gray = np.ascontiguousarray(arr)
+        image = QImage(gray.data, w, h, int(gray.strides[0]), QImage.Format.Format_Grayscale8)
+        return image.copy()
+    if arr.shape[2] == 3:
+        rgba = np.dstack([arr, np.full((h, w), 255, np.uint8)])
     else:
-        img = QImage(arr.data, w, h, w * 3, QImage.Format.Format_RGB888)
-    return img.copy()
+        rgba = arr[:, :, :4]
+    rgba = np.ascontiguousarray(rgba)
+    image = QImage(
+        rgba.data, w, h, int(rgba.strides[0]), QImage.Format.Format_RGBA8888
+    )
+    return image.copy()
 
 
 class ImageView(QWidget):
@@ -309,16 +400,20 @@ class PreviewWorker(QThread):
         self.settings = settings
         self.orig_rgb = orig_rgb
         self.layout = layout
+        self.placed: np.ndarray | None = None
+        self.key_color = (0, 0, 0)
 
     def run(self) -> None:
         try:
             if self.layout:
                 canvas_wh, union = self.layout
-                matted, _placed, pix = process_single(
+                matted, placed, pix, key_color = process_single(
                     self.bgr, self.settings, canvas_wh, union
                 )
             else:
-                matted, _placed, pix = process_single(self.bgr, self.settings)
+                matted, placed, pix, key_color = process_single(self.bgr, self.settings)
+            self.placed = placed
+            self.key_color = key_color
             self.ready.emit(self.gen, self.orig_rgb, matted, pix)
         except Exception as exc:
             self.failed.emit(self.gen, str(exc))
@@ -406,8 +501,13 @@ class MainWindow(QMainWindow):
         self._preparing = False
         self._prep: PlaybackWorker | None = None
         self._layout: tuple | None = None
-        self._layout_key: tuple | None = None
+        self._saved_layout_key: tuple | None = None
         self._layout_worker: LayoutWorker | None = None
+        self._retired_threads: list[QThread] = []
+        self._base_frame: np.ndarray | None = None
+        self._base_color: tuple[int, int, int] | None = None
+        self._base_index = -1
+        self._base_matte_key: tuple | None = None
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -474,6 +574,15 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(panel)
+        self._input_guard = PanelInputGuard(scroll)
+        for box in panel.findChildren(QAbstractSpinBox):
+            box.installEventFilter(self._input_guard)
+            box.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        for box in panel.findChildren(QComboBox):
+            box.installEventFilter(self._input_guard)
+            box.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        for box in panel.findChildren(QSlider):
+            box.installEventFilter(self._input_guard)
         scroll.setMinimumWidth(320)
         scroll.setMaximumWidth(400)
         splitter.addWidget(scroll)
@@ -666,6 +775,68 @@ class MainWindow(QMainWindow):
         pf.addRow(self.hard_alpha)
         v.addWidget(pix_g)
 
+        size_g = QGroupBox("画面大小")
+        size_l = QVBoxLayout(size_g)
+        self.frame_size_label = QLabel("当前每帧：尚未生成")
+        self.frame_size_label.setWordWrap(True)
+        size_l.addWidget(self.frame_size_label)
+        scale_row = QHBoxLayout()
+        self.frame_scale = QSlider(Qt.Orientation.Horizontal)
+        self.frame_scale.setRange(10, 400)
+        self.frame_scale.setValue(100)
+        self.frame_scale.setSingleStep(5)
+        self.frame_scale.setPageStep(25)
+        self.frame_scale.setToolTip(
+            "相对当前每帧大小等比放大或缩小。100% 是预设算出的尺寸。"
+            "放大时会按更高分辨率重绘，精细度会提高；缩小则会变粗。"
+        )
+        self.frame_scale.valueChanged.connect(self._on_frame_scale)
+        self.frame_scale_label = QLabel("100%")
+        self.frame_scale_label.setMinimumWidth(48)
+        scale_row.addWidget(self.frame_scale, 1)
+        scale_row.addWidget(self.frame_scale_label)
+        size_l.addLayout(scale_row)
+        v.addWidget(size_g)
+
+        post_g = QGroupBox("后处理")
+        post = QVBoxLayout(post_g)
+        self.outline = QCheckBox("边缘描边")
+        self.outline.setToolTip("处理完成后再沿角色外侧描一圈，用来压住残留边缘、让轮廓更清楚。")
+        post.addWidget(self.outline)
+        outline_form = QFormLayout()
+        color_row = QHBoxLayout()
+        self.outline_swatch = QPushButton()
+        self.outline_swatch.setFixedSize(36, 28)
+        self.outline_swatch.clicked.connect(self._pick_outline_color)
+        self._outline = (0, 0, 0)
+        self._update_outline_swatch()
+        color_row.addWidget(self.outline_swatch)
+        color_row.addStretch(1)
+        outline_form.addRow("描边颜色", color_row)
+        self.outline_width = QDoubleSpinBox()
+        self.outline_width.setRange(0.1, 32.0)
+        self.outline_width.setDecimals(1)
+        self.outline_width.setSingleStep(0.1)
+        self.outline_width.setValue(2.0)
+        outline_form.addRow("粗细", self.outline_width)
+        self.outline_opacity = QDoubleSpinBox()
+        self.outline_opacity.setRange(0.0, 100.0)
+        self.outline_opacity.setDecimals(1)
+        self.outline_opacity.setSingleStep(1.0)
+        self.outline_opacity.setValue(100.0)
+        self.outline_opacity.setSuffix(" %")
+        outline_form.addRow("不透明度", self.outline_opacity)
+        self.outline_gradient = QDoubleSpinBox()
+        self.outline_gradient.setRange(0.0, 100.0)
+        self.outline_gradient.setDecimals(1)
+        self.outline_gradient.setSingleStep(1.0)
+        self.outline_gradient.setValue(70.0)
+        self.outline_gradient.setSuffix(" %")
+        self.outline_gradient.setToolTip("0 是实心描边。数值越大，外圈越淡，厚度感越明显。")
+        outline_form.addRow("渐变", self.outline_gradient)
+        post.addLayout(outline_form)
+        v.addWidget(post_g)
+
         exp_g = QGroupBox("导出")
         ef = QVBoxLayout(exp_g)
         dir_row = QHBoxLayout()
@@ -710,6 +881,10 @@ class MainWindow(QMainWindow):
             self.target_h,
             self.colors,
             self.hard_alpha,
+            self.outline,
+            self.outline_width,
+            self.outline_opacity,
+            self.outline_gradient,
         ):
             if isinstance(w, QComboBox):
                 w.currentIndexChanged.connect(lambda _i: self._schedule_preview())
@@ -730,6 +905,53 @@ class MainWindow(QMainWindow):
 
     def _status(self, text: str) -> None:
         self.statusBar().showMessage(text)
+
+    def _on_frame_scale(self, value: int) -> None:
+        self.frame_scale_label.setText(f"{value}%")
+        if not self._rescale_current():
+            self._schedule_preview()
+
+    def _rescale_current(self) -> bool:
+        if (
+            self._base_frame is None
+            or self._base_color is None
+            or self._base_index != self.slider.value()
+            or self._base_matte_key != self._layout_key()
+        ):
+            return False
+        pix = style_placed(self._base_frame, self._base_color, self.collect_settings())
+        shown = magnify_pixels(pix, 280)
+        self.view_pix.set_image(composite_checker(shown, 8))
+        self._set_frame_size_label(pix)
+        self._clip = None
+        self._clip_key = None
+        return True
+
+    def _remember_base(self, placed: np.ndarray, key_color: tuple[int, int, int]) -> None:
+        self._base_frame = placed
+        self._base_color = key_color
+        self._base_index = self.slider.value()
+        self._base_matte_key = self._layout_key()
+
+    def _set_frame_size_label(self, image: np.ndarray) -> None:
+        height, width = image.shape[:2]
+        self.frame_size_label.setText(
+            f"当前每帧：{width}×{height}    缩放 {self.frame_scale.value()}%"
+        )
+
+    def _update_outline_swatch(self) -> None:
+        r, g, b = self._outline
+        self.outline_swatch.setStyleSheet(
+            f"background: rgb({r},{g},{b}); border: 1px solid #888; border-radius: 4px;"
+        )
+
+    def _pick_outline_color(self) -> None:
+        color = QColorDialog.getColor(QColor(*self._outline), self, "描边颜色")
+        if not color.isValid():
+            return
+        self._outline = (color.red(), color.green(), color.blue())
+        self._update_outline_swatch()
+        self._schedule_preview()
 
     def _update_swatch(self) -> None:
         r, g, b = self._chroma
@@ -840,6 +1062,13 @@ class MainWindow(QMainWindow):
         )
         self.manual_key.setChecked(False)
         self.strip_green.setChecked(False)
+        self.outline.setChecked(False)
+        self.outline_width.setValue(2)
+        self.outline_opacity.setValue(100)
+        self.outline_gradient.setValue(70)
+        self._outline = (0, 0, 0)
+        self._update_outline_swatch()
+        self.frame_scale.setValue(100)
         self.hard_alpha.setChecked(True)
         if spec["mode"] == "chroma":
             self.btn_chroma.setChecked(True)
@@ -971,7 +1200,7 @@ class MainWindow(QMainWindow):
         self._clip = None
         self._clip_key = None
         self._layout = None
-        self._layout_key = None
+        self._saved_layout_key = None
         if self._layout_worker and self._layout_worker.isRunning():
             self._layout_worker.cancel()
         try:
@@ -1036,6 +1265,12 @@ class MainWindow(QMainWindow):
             palette_colors=self.colors.value(),
             hard_alpha=self.hard_alpha.isChecked(),
             export_gif=self.export_gif.isChecked(),
+            frame_scale=self.frame_scale.value(),
+            outline=self.outline.isChecked(),
+            outline_color=self._outline,
+            outline_width=self.outline_width.value(),
+            outline_opacity=self.outline_opacity.value(),
+            outline_gradient=self.outline_gradient.value(),
         )
 
     def _settings_key(self) -> tuple:
@@ -1061,6 +1296,12 @@ class MainWindow(QMainWindow):
             settings.target_height,
             settings.palette_colors,
             settings.hard_alpha,
+            settings.frame_scale,
+            settings.outline,
+            settings.outline_color,
+            settings.outline_width,
+            settings.outline_opacity,
+            settings.outline_gradient,
             settings.min_alpha,
             settings.despeckle,
         )
@@ -1133,10 +1374,11 @@ class MainWindow(QMainWindow):
         layout: tuple | None,
     ) -> None:
         if layout is None:
-            matted, _placed, pix = process_single(bgr, settings)
+            matted, placed, pix, key_color = process_single(bgr, settings)
         else:
             canvas_wh, union = layout
-            matted, _placed, pix = process_single(bgr, settings, canvas_wh, union)
+            matted, placed, pix, key_color = process_single(bgr, settings, canvas_wh, union)
+        self._remember_base(placed, key_color)
         self._show_preview(orig, matted, pix)
 
     def _layout_key(self) -> tuple:
@@ -1163,7 +1405,7 @@ class MainWindow(QMainWindow):
         )
 
     def _shared_layout(self) -> tuple | None:
-        if self._video and self._layout and self._layout_key == self._layout_key():
+        if self._video and self._layout and self._saved_layout_key == self._layout_key():
             return self._layout
         return None
 
@@ -1178,11 +1420,16 @@ class MainWindow(QMainWindow):
         exporting = bool(self._export and self._export.isRunning())
         return preparing or exporting
 
+    def _retire_thread(self, thread: QThread) -> None:
+        """运行中的线程不能立刻丢掉，否则窗口会闪退。"""
+        self._retired_threads.append(thread)
+        thread.finished.connect(lambda t=thread: self._retired_threads.remove(t) if t in self._retired_threads else None)
+
     def _ensure_layout(self) -> None:
         if not self._video:
             return
         key = self._layout_key()
-        if self._layout_key == key and self._layout:
+        if self._saved_layout_key == key and self._layout:
             return
         if (
             self._layout_worker
@@ -1192,6 +1439,7 @@ class MainWindow(QMainWindow):
             return
         if self._layout_worker and self._layout_worker.isRunning():
             self._layout_worker.cancel()
+            self._retire_thread(self._layout_worker)
         self._status("正在计算全片共用的裁切框")
         self._layout_worker = LayoutWorker(self._video.path, self.collect_settings(), key)
         self._layout_worker.ready.connect(self._on_layout_ready)
@@ -1201,7 +1449,7 @@ class MainWindow(QMainWindow):
     def _on_layout_ready(self, key: object, canvas_wh: object, union: object) -> None:
         if key != self._layout_key():
             return
-        self._layout_key = key if isinstance(key, tuple) else None
+        self._saved_layout_key = key if isinstance(key, tuple) else None
         self._layout = (canvas_wh, union)  # type: ignore[assignment]
         self._status("已按全片统一裁切")
         self._schedule_preview()
@@ -1214,6 +1462,9 @@ class MainWindow(QMainWindow):
         if gen != self._preview_gen:
             self._timer.start(40)
             return
+        worker = self.sender()
+        if isinstance(worker, PreviewWorker):
+            self._remember_base(worker.placed, worker.key_color)
         self._show_preview(orig, matted, pix)
         if self._shared_layout() is None and not self._full_pass_running():
             self._ensure_layout()
@@ -1246,6 +1497,7 @@ class MainWindow(QMainWindow):
         self.view_matte.set_image(composite_checker(matted, 10))
         shown = magnify_pixels(pix, 280)
         self.view_pix.set_image(composite_checker(shown, 8))
+        self._set_frame_size_label(pix)
 
     def _start_export(self) -> None:
         if not self._video:
@@ -1415,6 +1667,7 @@ class MainWindow(QMainWindow):
         self.view_matte.set_image(composite_checker(mattes[index], 10))
         shown = magnify_pixels(pixels[index], 280)
         self.view_pix.set_image(composite_checker(shown, 8))
+        self._set_frame_size_label(pixels[index])
         self._update_frame_label()
 
     def _pause_for_scrub(self) -> None:

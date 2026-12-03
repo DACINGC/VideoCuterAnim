@@ -158,11 +158,12 @@ def pixelate_rgba(
     h, w = rgba.shape[:2]
     if h <= 0 or w <= 0:
         return rgba
-    if target_height > 0 and target_height < h:
+    if target_height > 0 and target_height != h:
         scale = target_height / h
         new_w = max(1, int(round(w * scale)))
-        new_h = int(target_height)
-        out = cv2.resize(rgba, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
+        out = cv2.resize(
+            rgba, (new_w, int(target_height)), interpolation=cv2.INTER_NEAREST
+        )
     else:
         out = rgba.copy()
     if palette_colors and palette_colors >= 2:
@@ -225,6 +226,65 @@ def checkerboard(h: int, w: int, cell: int = 8) -> np.ndarray:
     img[:] = (70, 70, 74)
     img[grid] = (110, 110, 116)
     return img
+
+
+def fit_export_height(rgba: np.ndarray, height: int, pixelated: bool) -> np.ndarray:
+    """把成片缩放到指定高度。0 表示保持当前尺寸。"""
+    if height <= 0:
+        return rgba
+    h, w = rgba.shape[:2]
+    if h <= 0 or h == height:
+        return rgba
+    scale = height / h
+    nw = max(1, int(round(w * scale)))
+    if pixelated:
+        interp = cv2.INTER_NEAREST
+    elif scale > 1:
+        interp = cv2.INTER_CUBIC
+    else:
+        interp = cv2.INTER_AREA
+    return cv2.resize(rgba, (nw, int(height)), interpolation=interp)
+
+
+def add_outline(
+    rgba: np.ndarray,
+    color: tuple[int, int, int] = (0, 0, 0),
+    thickness: float = 2,
+    opacity: float = 100,
+    gradient: float = 70,
+) -> np.ndarray:
+    """在角色外侧加一圈描边。粗细、透明度和渐变都可以是小数。"""
+    thickness = float(max(0.0, thickness))
+    opacity = float(np.clip(opacity, 0.0, 100.0))
+    gradient = float(np.clip(gradient, 0.0, 100.0))
+    if thickness <= 0 or opacity <= 0 or rgba.size == 0:
+        return rgba
+    pad = max(1, int(np.ceil(thickness)))
+    padded = np.pad(rgba, ((pad, pad), (pad, pad), (0, 0)))
+    fg = padded[:, :, 3] >= 128
+    if not np.any(fg):
+        return padded
+    outside = np.where(fg, 0, 255).astype(np.uint8)
+    dist = cv2.distanceTransform(outside, cv2.DIST_L2, 5)
+    band = (dist > 0) & (dist <= thickness)
+    if gradient <= 0:
+        fade = np.ones(dist.shape, dtype=np.float32)
+    else:
+        fade = np.clip(1.0 - (dist - 0.5) / thickness * (gradient / 100.0), 0, 1)
+    stroke_a = np.zeros(dist.shape, dtype=np.float32)
+    stroke_a[band] = fade[band] * (opacity / 100.0)
+    src_a = padded[:, :, 3:4].astype(np.float32) / 255.0
+    stroke = stroke_a[:, :, None] * (1.0 - src_a)
+    out_a = src_a + stroke
+    color_px = np.array(color, dtype=np.float32).reshape(1, 1, 3)
+    src_rgb = padded[:, :, :3].astype(np.float32)
+    out_rgb = src_rgb * src_a + color_px * stroke
+    safe = np.maximum(out_a, 1e-6)
+    result = np.zeros_like(padded)
+    result[:, :, :3] = np.clip(out_rgb / safe, 0, 255).astype(np.uint8)
+    result[:, :, 3] = np.clip(out_a[:, :, 0] * 255, 0, 255).astype(np.uint8)
+    result[result[:, :, 3] == 0, :3] = 0
+    return result
 
 
 def composite_checker(rgba: np.ndarray, cell: int = 8) -> np.ndarray:
