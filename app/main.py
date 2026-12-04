@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 
 def _parse_color(text: str) -> tuple[int, int, int]:
@@ -15,7 +16,12 @@ def _parse_color(text: str) -> tuple[int, int, int]:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="视频抠像裁剪 · 导出游戏序列帧")
-    p.add_argument("--export", metavar="VIDEO", help="无界面导出该视频")
+    p.add_argument(
+        "--export",
+        metavar="VIDEO",
+        nargs="+",
+        help="无界面导出这些视频，可以给多个",
+    )
     p.add_argument("--mode", choices=["ai", "chroma"], default="ai")
     p.add_argument("--out", default="output", help="导出根目录")
     p.add_argument("--fps", type=float, default=12)
@@ -58,7 +64,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_export(args: argparse.Namespace) -> int:
-    from app.core.pipeline import Settings, export_video
+    from app.core.batch import BatchItem, export_items
+    from app.core.pipeline import Settings
 
     chroma = args.mode == "chroma"
     settings = Settings(
@@ -90,12 +97,35 @@ def run_export(args: argparse.Namespace) -> int:
         outline_gradient=args.outline_gradient,
     )
 
-    def progress(cur: int, total: int, msg: str) -> None:
-        print(f"[{cur}/{total}] {msg}", flush=True)
+    items = [
+        BatchItem(
+            path=str(Path(video).resolve()),
+            name=Path(video).name,
+            chroma_color=settings.chroma_color,
+        )
+        for video in args.export
+    ]
+    total = len(items)
 
-    root = export_video(args.export, settings, args.out, progress=progress)
-    print(f"OK {root}")
-    return 0
+    def progress(index: int, cur: int, step_total: int, msg: str) -> None:
+        print(f"[{index + 1}/{total}] {items[index].name} {msg}", flush=True)
+
+    def done(index: int) -> None:
+        item = items[index]
+        if item.out_root:
+            print(f"OK {item.name} -> {item.out_root}", flush=True)
+        else:
+            print(f"FAIL {item.name}: {item.error or item.message}", flush=True)
+
+    summary = export_items(
+        items,
+        settings,
+        args.out,
+        on_progress=progress,
+        on_done=done,
+    )
+    print(summary.text(), flush=True)
+    return 0 if summary.failed == 0 else 1
 
 
 def run_gui() -> int:

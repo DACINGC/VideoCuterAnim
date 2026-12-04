@@ -196,7 +196,9 @@ def export_video(
     out_dir: str | Path,
     cancel: Event | None = None,
     progress: ProgressFn | None = None,
+    stem: str | None = None,
 ) -> Path:
+    """导出单个视频。stem 用来指定输出文件夹名，批量导出时避免同名互相覆盖。"""
     def report(cur: int, total: int, msg: str) -> None:
         if progress:
             progress(cur, total, msg)
@@ -219,7 +221,7 @@ def export_video(
         root = export_sequence(
             placed,
             out_dir,
-            Path(source.path).stem,
+            stem or Path(source.path).stem,
             settings.target_fps,
             export_gif=settings.export_gif,
         )

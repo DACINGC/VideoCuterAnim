@@ -63,6 +63,9 @@ def export_sequence(
     frames_dir.mkdir(parents=True, exist_ok=True)
     if not frames:
         raise ValueError("没有可导出的帧")
+    # 上一次导出的帧可能更多，先清掉，否则会和 sheet.json 的帧数对不上
+    for old in frames_dir.glob("frame_*.png"):
+        old.unlink(missing_ok=True)
     h, w = frames[0].shape[:2]
     for i, frame in enumerate(frames):
         if frame.shape[0] != h or frame.shape[1] != w:
@@ -72,6 +75,8 @@ def export_sequence(
     save_png(root / "sheet.png", sheet)
     if export_gif:
         save_gif(root / "preview.gif", frames, fps)
+    else:
+        (root / "preview.gif").unlink(missing_ok=True)
     meta = {
         "image": "sheet.png",
         "frame_width": w,

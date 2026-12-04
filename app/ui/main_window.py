@@ -47,6 +47,16 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.ai_matte import MODELS, download_state, model_ready, model_spec
+from app.core.batch import (
+    DONE,
+    FAILED,
+    PENDING,
+    BatchItem,
+    BatchSummary,
+    export_items,
+    probe_item,
+    scan_paths,
+)
 from app.core.frames import BBox, composite_checker, magnify_pixels
 from app.core.profiles import (
     clean_profile_name,
@@ -57,16 +67,15 @@ from app.core.profiles import (
 )
 from app.core.pipeline import (
     Settings,
-    export_video,
     measure_layout,
     process_single,
     render_preview,
     style_placed,
 )
 from app.core.reader import VideoSource
+from app.ui.queue_panel import QueuePanel
 
 VIDEO_FILTER = "视频 (*.mp4 *.mov *.avi *.mkv *.webm *.m4v);;所有文件 (*.*)"
-VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 
 STYLESHEET = """
 QMainWindow, QWidget { background: #1e1f22; color: #e8e8ea; font-size: 13px; }
@@ -150,6 +159,25 @@ QProgressBar {
 QProgressBar::chunk { background: #2f7fd1; border-radius: 3px; }
 QScrollArea { border: none; }
 QStatusBar { background: #18191c; color: #aaa; }
+QTreeWidget {
+    background: #24262b; border: 1px solid #3a3d42; border-radius: 5px;
+    alternate-background-color: #282b30; outline: none;
+}
+QTreeWidget::item { padding: 4px 2px; border-bottom: 1px solid #2e3136; }
+QTreeWidget::item:selected { background: #2c4a6e; }
+QTreeWidget::item:hover { background: #2b3038; }
+QHeaderView::section {
+    background: #2b2e33; color: #b8bcc4; border: none;
+    border-bottom: 1px solid #3a3d42; padding: 4px 6px; font-weight: 600;
+}
+QCheckBox { spacing: 6px; }
+QCheckBox::indicator {
+    width: 15px; height: 15px; border: 1px solid #5a606b; border-radius: 3px;
+    background: #2b2e33;
+}
+QCheckBox::indicator:checked { background: #2f7fd1; border-color: #6ea8e8; }
+QPushButton#dangerBtn { background: #5a3a3a; }
+QPushButton#dangerBtn:hover { background: #6e4646; }
 """
 
 
@@ -357,16 +385,26 @@ class ImageView(QWidget):
         self.update()
 
 
-class ExportWorker(QThread):
-    progressed = Signal(int, int, str)
-    succeeded = Signal(str)
-    failed = Signal(str)
+class BatchWorker(QThread):
+    """按顺序导出整批视频。单个失败不影响后面的。"""
 
-    def __init__(self, video_path: str, settings: Settings, out_dir: str) -> None:
+    itemStarted = Signal(int)
+    itemProgress = Signal(int, int, int, str)
+    itemFinished = Signal(int)
+    allFinished = Signal(object)
+
+    def __init__(
+        self,
+        items: list[BatchItem],
+        settings: Settings,
+        out_dir: str,
+        skip_done: bool,
+    ) -> None:
         super().__init__()
-        self.video_path = video_path
+        self.items = items
         self.settings = settings
         self.out_dir = out_dir
+        self.skip_done = skip_done
         self._cancel = Event()
 
     def cancel(self) -> None:
@@ -374,20 +412,50 @@ class ExportWorker(QThread):
 
     def run(self) -> None:
         try:
-            root = export_video(
-                self.video_path,
+            summary = export_items(
+                self.items,
                 self.settings,
                 self.out_dir,
                 cancel=self._cancel,
-                progress=lambda c, t, m: self.progressed.emit(c, t, m),
+                skip_done=self.skip_done,
+                on_start=lambda i: self.itemStarted.emit(i),
+                on_progress=lambda i, c, t, m: self.itemProgress.emit(i, c, t, m),
+                on_done=lambda i: self.itemFinished.emit(i),
             )
+        except Exception as exc:  # noqa: BLE001 - 兜底，不能让线程静默死掉
+            summary = BatchSummary(total=len(self.items), failed=len(self.items))
+            for item in self.items:
+                if item.status not in (DONE, FAILED):
+                    item.status = FAILED
+                    item.message = str(exc)
+                    item.error = str(exc)
+        self.allFinished.emit(summary)
+
+
+class ProbeWorker(QThread):
+    """后台读每个视频的尺寸、时长和缩略图，避免导入大文件夹时卡住界面。"""
+
+    probed = Signal(int)
+
+    def __init__(self, items: list[tuple[int, BatchItem]]) -> None:
+        super().__init__()
+        self._jobs = items
+        self._cancel = Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        for index, item in self._jobs:
             if self._cancel.is_set():
                 return
-            self.succeeded.emit(str(root))
-        except InterruptedError:
-            return
-        except Exception as exc:
-            self.failed.emit(str(exc))
+            try:
+                probe_item(item)
+            except Exception as exc:  # noqa: BLE001
+                item.error = str(exc)
+                item.status = FAILED
+                item.message = f"无法打开：{exc}"
+            self.probed.emit(index)
 
 
 class PreviewWorker(QThread):
@@ -489,14 +557,19 @@ class PlaybackWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("视频抠像裁剪 · 序列帧导出")
-        self.resize(1280, 820)
+        self.setWindowTitle("视频抠像裁剪 · 批量序列帧导出")
+        self.resize(1600, 900)
         self.setAcceptDrops(True)
         self.setStyleSheet(STYLESHEET)
 
         self._video: VideoSource | None = None
         self._indices: list[int] = []
-        self._export: ExportWorker | None = None
+        self._items: list[BatchItem] = []
+        self._current: BatchItem | None = None
+        self._batch: BatchWorker | None = None
+        self._batch_rows: list[int] = []
+        self._batch_done = 0
+        self._probe: ProbeWorker | None = None
         self._preview: PreviewWorker | None = None
         self._preview_gen = 0
         self._crop: BBox | None = None
@@ -548,13 +621,32 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         layout.addWidget(splitter)
 
-        left = QWidget()
-        left_l = QVBoxLayout(left)
-        left_l.setContentsMargins(0, 0, 0, 0)
+        # 左：批量队列 + 批量导出
+        self.queue = QueuePanel()
+        self.queue.setMinimumWidth(330)
+        self.queue.setMaximumWidth(460)
+        self.queue.out_dir.setText(default_output_dir())
+        self.queue.addFilesRequested.connect(self._open_dialog)
+        self.queue.addFolderRequested.connect(self._open_folder_dialog)
+        self.queue.removeRequested.connect(self._remove_selected)
+        self.queue.clearRequested.connect(self._clear_queue)
+        self.queue.currentChanged.connect(self._on_queue_current)
+        self.queue.exportRequested.connect(self._start_batch_export)
+        self.queue.cancelRequested.connect(self._cancel_export)
+        self.queue.browseOutRequested.connect(self._browse_out)
+        splitter.addWidget(self.queue)
+
+        # 中：预览
+        center = QWidget()
+        center_l = QVBoxLayout(center)
+        center_l.setContentsMargins(0, 0, 0, 0)
         self.mode_banner = QLabel("当前模式")
         self.mode_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.mode_banner.setFixedHeight(40)
-        left_l.addWidget(self.mode_banner)
+        center_l.addWidget(self.mode_banner)
+        self.info_label = QLabel("未加载视频")
+        self.info_label.setStyleSheet("color:#9aa0a8;")
+        center_l.addWidget(self.info_label)
         top_row = QHBoxLayout()
         self.view_orig = ImageView("原片", interactive=True)
         self.view_matte = ImageView("抠像")
@@ -562,9 +654,9 @@ class MainWindow(QMainWindow):
         self.view_orig.cropCommitted.connect(self._on_crop)
         top_row.addWidget(self.view_orig, 1)
         top_row.addWidget(self.view_matte, 1)
-        left_l.addLayout(top_row, 2)
+        center_l.addLayout(top_row, 2)
         self.view_pix = ImageView("像素化（最近邻放大预览）")
-        left_l.addWidget(self.view_pix, 3)
+        center_l.addWidget(self.view_pix, 3)
 
         time_row = QHBoxLayout()
         self.slider = QSlider(Qt.Orientation.Horizontal)
@@ -574,19 +666,26 @@ class MainWindow(QMainWindow):
         self.frame_label = QLabel("0 / 0")
         time_row.addWidget(self.slider, 1)
         time_row.addWidget(self.frame_label)
-        left_l.addLayout(time_row)
+        center_l.addLayout(time_row)
         play_row = QHBoxLayout()
         self.play_btn = QPushButton("播放")
         self.play_btn.setObjectName("playBtn")
         self.play_btn.clicked.connect(self._toggle_play)
         self.loop_chk = QCheckBox("循环")
         self.loop_chk.setChecked(True)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFixedWidth(220)
+        self.progress.setToolTip("准备动画、下载模型时的进度")
         play_row.addWidget(self.play_btn)
         play_row.addWidget(self.loop_chk)
         play_row.addStretch(1)
-        left_l.addLayout(play_row)
-        splitter.addWidget(left)
+        play_row.addWidget(self.progress)
+        center_l.addLayout(play_row)
+        splitter.addWidget(center)
 
+        # 右：参数
         panel = self._build_panel()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -600,15 +699,17 @@ class MainWindow(QMainWindow):
             box.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         for box in panel.findChildren(QSlider):
             box.installEventFilter(self._input_guard)
-        scroll.setMinimumWidth(320)
-        scroll.setMaximumWidth(400)
+        scroll.setMinimumWidth(330)
+        scroll.setMaximumWidth(420)
         splitter.addWidget(scroll)
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 0)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([360, 840, 380])
 
         bar = QStatusBar()
         self.setStatusBar(bar)
-        self._status("将视频拖入窗口，或点击打开")
+        self._status("把视频或文件夹拖进窗口，或在左侧点「添加视频」")
 
     def _build_panel(self) -> QWidget:
         panel = QWidget()
@@ -676,16 +777,6 @@ class MainWindow(QMainWindow):
         v.addWidget(config_box)
         self._reload_profile_combo()
 
-        video_g = QGroupBox("视频")
-        vf = QVBoxLayout(video_g)
-        open_btn = QPushButton("打开视频…")
-        open_btn.clicked.connect(self._open_dialog)
-        vf.addWidget(open_btn)
-        self.info_label = QLabel("未加载")
-        self.info_label.setWordWrap(True)
-        vf.addWidget(self.info_label)
-        v.addWidget(video_g)
-
         self.matte_g = QGroupBox("抠像")
         mf = QVBoxLayout(self.matte_g)
         mode_row = QHBoxLayout()
@@ -747,9 +838,13 @@ class MainWindow(QMainWindow):
         self.swatch.setFixedSize(36, 28)
         self.swatch.clicked.connect(self._pick_dialog)
         self._update_swatch()
+        self.key_all_btn = QPushButton("用到全部")
+        self.key_all_btn.setToolTip("把当前颜色应用到队列里的所有视频")
+        self.key_all_btn.clicked.connect(self._apply_key_to_all)
         color_row.addWidget(self.color_caption)
         color_row.addWidget(self.pick_btn)
         color_row.addWidget(self.swatch)
+        color_row.addWidget(self.key_all_btn)
         color_row.addStretch()
         mf.addLayout(color_row)
         self.manual_key = QCheckBox("AI 去溢色时使用吸取的颜色（否则自动取画面边缘）")
@@ -942,33 +1037,10 @@ class MainWindow(QMainWindow):
         post.addLayout(outline_form)
         v.addWidget(post_g)
 
-        exp_g = QGroupBox("导出")
-        ef = QVBoxLayout(exp_g)
-        dir_row = QHBoxLayout()
-        self.out_dir = QLineEdit(default_output_dir())
-        browse = QPushButton("…")
-        browse.setFixedWidth(36)
-        browse.clicked.connect(self._browse_out)
-        dir_row.addWidget(self.out_dir)
-        dir_row.addWidget(browse)
-        ef.addLayout(dir_row)
-        self.export_gif = QCheckBox("同时导出 GIF")
-        self.export_gif.setChecked(True)
-        self.export_gif.setToolTip("和序列帧放在同一目录，文件名为 preview.gif，按抽帧 FPS 循环播放")
-        ef.addWidget(self.export_gif)
-        self.export_btn = QPushButton("一键导出")
-        self.export_btn.setObjectName("exportBtn")
-        self.export_btn.clicked.connect(self._start_export)
-        ef.addWidget(self.export_btn)
-        self.cancel_btn = QPushButton("取消导出")
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self._cancel_export)
-        ef.addWidget(self.cancel_btn)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        ef.addWidget(self.progress)
-        v.addWidget(exp_g)
+        note = QLabel("以上参数对队列里的所有视频生效。裁切框和幕布色按视频各存一份。")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#9aa0a8;")
+        v.addWidget(note)
         v.addStretch()
 
         for w in (
@@ -1042,8 +1114,8 @@ class MainWindow(QMainWindow):
             self.outline_gradient,
             self.fps,
             self.frame_scale,
-            self.export_gif,
-            self.out_dir,
+            self.queue.export_gif,
+            self.queue.out_dir,
             self.loop_chk,
             self.model_combo,
         ):
@@ -1052,6 +1124,14 @@ class MainWindow(QMainWindow):
 
     def _status(self, text: str) -> None:
         self.statusBar().showMessage(text)
+
+    @property
+    def out_dir(self) -> QLineEdit:
+        return self.queue.out_dir
+
+    @property
+    def export_gif(self) -> QCheckBox:
+        return self.queue.export_gif
 
     def _on_frame_scale(self, value: int) -> None:
         self.frame_scale_label.setText(f"{value}%")
@@ -1532,33 +1612,51 @@ class MainWindow(QMainWindow):
     def _pick_dialog(self) -> None:
         color = QColorDialog.getColor(QColor(*self._chroma), self, "背景色")
         if color.isValid():
-            self._chroma = (color.red(), color.green(), color.blue())
-            self._update_swatch()
-            self._touch_profiles()
-            self._schedule_preview()
+            self._set_key_color((color.red(), color.green(), color.blue()))
 
     def _on_color_picked(self, r: int, g: int, b: int) -> None:
-        self._chroma = (r, g, b)
-        self._update_swatch()
         self.pick_btn.setChecked(False)
+        self._set_key_color((r, g, b))
         self._status(f"已取色 RGB({r}, {g}, {b})")
+
+    def _set_key_color(self, color: tuple[int, int, int]) -> None:
+        self._chroma = color
+        if self._current is not None:
+            self._current.chroma_color = color
+        self._update_swatch()
         self._touch_profiles()
         self._schedule_preview()
+
+    def _apply_key_to_all(self) -> None:
+        if not self._items:
+            self._status("队列是空的")
+            return
+        for item in self._items:
+            item.chroma_color = self._chroma
+        self._status(f"已把 RGB{tuple(self._chroma)} 用到 {len(self._items)} 个视频")
 
     def _toggle_crop(self, on: bool) -> None:
         self.view_orig.crop_mode = on and not self.pick_btn.isChecked()
         if on:
             self._status("在原片上拖拽框选角色区域")
+        if self._current is not None:
+            self._current.crop_enabled = on
         self._schedule_preview()
 
     def _on_crop(self, rect: object) -> None:
         self._crop = rect if self.crop_chk.isChecked() else None
+        if self._current is not None:
+            self._current.crop_rect = self._crop  # type: ignore[assignment]
+            self._current.crop_enabled = self.crop_chk.isChecked()
         self.view_orig.set_crop_rect(self._crop)
         self._schedule_preview()
 
     def _clear_crop(self) -> None:
         self._crop = None
         self.crop_chk.setChecked(False)
+        if self._current is not None:
+            self._current.crop_rect = None
+            self._current.crop_enabled = False
         self.view_orig.set_crop_rect(None)
         self._schedule_preview()
 
@@ -1567,24 +1665,179 @@ class MainWindow(QMainWindow):
         if d:
             self.out_dir.setText(d)
 
+    # ---- 队列 ----
+
     def _open_dialog(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "打开视频", "", VIDEO_FILTER)
-        if path:
-            self.load_video(path)
+        paths, _ = QFileDialog.getOpenFileNames(self, "添加视频（可多选）", "", VIDEO_FILTER)
+        if paths:
+            self._add_paths(paths)
+
+    def _open_folder_dialog(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "添加文件夹", "")
+        if folder:
+            self._add_paths([folder])
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:
-        for url in event.mimeData().urls():
-            path = Path(url.toLocalFile())
-            if path.suffix.lower() in VIDEO_EXTS:
-                self.load_video(str(path))
-                return
-        self._status("请拖入视频文件")
+        paths = [url.toLocalFile() for url in event.mimeData().urls()]
+        if not self._add_paths(paths):
+            self._status("没有找到支持的视频文件")
+
+    def _add_paths(self, paths: list[str]) -> bool:
+        """把文件或文件夹加入队列。返回是否真的加了东西。"""
+        if self._batch and self._batch.isRunning():
+            self._status("批量导出进行中，先取消或等它跑完")
+            return False
+        found = scan_paths(paths)
+        if not found:
+            return False
+        known = {item.path.casefold() for item in self._items}
+        added: list[tuple[int, BatchItem]] = []
+        for path in found:
+            if path.casefold() in known:
+                continue
+            known.add(path.casefold())
+            item = BatchItem(
+                path=path,
+                name=Path(path).name,
+                chroma_color=tuple(self._chroma),  # type: ignore[arg-type]
+            )
+            self._items.append(item)
+            added.append((len(self._items) - 1, item))
+        if not added:
+            self._status("这些视频已经在队列里了")
+            return False
+        self.queue.set_items(self._items, keep_current=added[0][0])
+        self._restart_probe()
+        skipped = len(found) - len(added)
+        text = f"已加入 {len(added)} 个视频"
+        if skipped:
+            text += f"，{skipped} 个已在队列中"
+        self._status(text)
+        return True
+
+    def _restart_probe(self) -> None:
+        """给还没读过的视频补上尺寸和缩略图。队列变动后重跑一遍。"""
+        if self._probe and self._probe.isRunning():
+            self._probe.cancel()
+            self._retire_thread(self._probe)
+            self._probe = None
+        jobs = [
+            (index, item)
+            for index, item in enumerate(self._items)
+            if not item.probed and not item.error
+        ]
+        if not jobs:
+            return
+        self._probe = ProbeWorker(jobs)
+        self._probe.probed.connect(self._on_probed)
+        self._probe.start()
+
+    def _on_probed(self, index: int) -> None:
+        if self.sender() is not self._probe:
+            return
+        if not (0 <= index < len(self._items)):
+            return
+        item = self._items[index]
+        if item.thumb is not None:
+            pixmap = QPixmap.fromImage(numpy_to_qimage(item.thumb))
+            self.queue.set_thumb(index, pixmap)
+        self.queue.refresh_row(index)
+        if item is self._current:
+            self._update_info_label()
+
+    def _remove_selected(self) -> None:
+        if self._batch and self._batch.isRunning():
+            self._status("批量导出进行中，不能移除")
+            return
+        rows = self.queue.selected_indices()
+        if not rows:
+            self._status("先在队列里选中要移除的行")
+            return
+        for index in sorted(rows, reverse=True):
+            if 0 <= index < len(self._items):
+                self._items.pop(index)
+        self._unload_video()
+        self.queue.set_items(self._items, keep_current=0 if self._items else -1)
+        self._restart_probe()
+        self._status(f"已移除 {len(rows)} 个视频")
+
+    def _clear_queue(self) -> None:
+        if self._batch and self._batch.isRunning():
+            self._status("批量导出进行中，不能清空")
+            return
+        if not self._items:
+            return
+        answer = QMessageBox.question(
+            self,
+            "清空队列",
+            f"要把 {len(self._items)} 个视频移出队列吗？\n已导出的文件不会删除。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._items.clear()
+        self._unload_video()
+        self.queue.set_items(self._items)
+        self._restart_probe()
+        self._status("队列已清空")
+
+    def _unload_video(self) -> None:
+        self._save_item_state()
+        self._set_playing(False)
+        self._cancel_prepare()
+        self._current = None
+        self._clip = None
+        self._clip_key = None
+        self._layout = None
+        self._saved_layout_key = None
+        self._crop = None
+        if self._layout_worker and self._layout_worker.isRunning():
+            self._layout_worker.cancel()
+        if self._video:
+            self._video.close()
+            self._video = None
+        self._indices = []
+        self.slider.setEnabled(False)
+        self.view_orig.set_image(None)
+        self.view_orig.set_crop_rect(None)
+        self.view_matte.set_placeholder("等待视频")
+        self.view_pix.set_placeholder("等待视频")
+        self.info_label.setText("未加载视频")
+        self._update_frame_label()
+
+    def _on_queue_current(self, index: int) -> None:
+        if not (0 <= index < len(self._items)):
+            self._unload_video()
+            return
+        item = self._items[index]
+        if item is self._current and self._video is not None:
+            return
+        self._load_item(item)
 
     def load_video(self, path: str) -> None:
+        """加入队列并选中这个视频。保留给外部调用和拖放。"""
+        if not self._add_paths([path]):
+            for index, item in enumerate(self._items):
+                if item.path.casefold() == str(Path(path).resolve()).casefold():
+                    self.queue.set_current(index)
+                    return
+
+    def _save_item_state(self) -> None:
+        """把界面上按视频保存的两项写回当前任务。"""
+        item = self._current
+        if item is None:
+            return
+        item.crop_enabled = self.crop_chk.isChecked()
+        item.crop_rect = self._crop
+        item.chroma_color = tuple(self._chroma)  # type: ignore[assignment]
+
+    def _load_item(self, item: BatchItem) -> None:
+        self._save_item_state()
         self._set_playing(False)
         self._cancel_prepare()
         self._clip = None
@@ -1596,21 +1849,45 @@ class MainWindow(QMainWindow):
         try:
             if self._video:
                 self._video.close()
-            self._video = VideoSource(path)
+            self._video = VideoSource(item.path)
         except Exception as exc:
-            QMessageBox.critical(self, "打开失败", str(exc))
+            self._video = None
+            item.status = FAILED
+            item.error = str(exc)
+            item.message = str(exc)
+            self.queue.refresh_row(self._items.index(item))
+            self.view_orig.set_placeholder("无法打开")
+            self.view_matte.set_placeholder("无法打开")
+            self.view_pix.set_placeholder("无法打开")
+            self.info_label.setText(f"{item.name} · 无法打开：{exc}")
+            self._status(f"无法打开 {item.name}：{exc}")
+            self._current = item
             return
-        self._crop = None
-        self.view_orig.set_crop_rect(None)
+        self._current = item
+        self._chroma = tuple(item.chroma_color)  # type: ignore[assignment]
+        self._update_swatch()
+        self._crop = item.crop_rect if item.crop_enabled else None
+        self.crop_chk.blockSignals(True)
+        self.crop_chk.setChecked(item.crop_enabled)
+        self.crop_chk.blockSignals(False)
+        self.view_orig.set_crop_rect(self._crop)
+        self.view_orig.crop_mode = item.crop_enabled and not self.pick_btn.isChecked()
         self._rebuild_timeline()
-        info = self._video.info
-        self.info_label.setText(
-            f"{Path(path).name}\n{info.width}×{info.height} · {info.fps:.2f} fps · "
-            f"{info.duration:.2f}s · {info.frame_count} 帧"
-        )
-        self._status(f"已加载 {Path(path).name}")
+        self._update_info_label()
+        self._status(f"已加载 {item.name}")
         self.slider.setEnabled(True)
         self._schedule_preview()
+
+    def _update_info_label(self) -> None:
+        item = self._current
+        if item is None or self._video is None:
+            self.info_label.setText("未加载视频")
+            return
+        info = self._video.info
+        self.info_label.setText(
+            f"{item.name} · {info.width}×{info.height} · {info.fps:.2f} fps · "
+            f"{info.duration:.2f}s · {info.frame_count} 帧"
+        )
 
     def _rebuild_timeline(self) -> None:
         if not self._video:
@@ -1816,7 +2093,7 @@ class MainWindow(QMainWindow):
 
     def _full_pass_running(self) -> bool:
         preparing = self._preparing or bool(self._prep and self._prep.isRunning())
-        exporting = bool(self._export and self._export.isRunning())
+        exporting = bool(self._batch and self._batch.isRunning())
         return preparing or exporting
 
     def _retire_thread(self, thread: QThread) -> None:
@@ -1898,61 +2175,163 @@ class MainWindow(QMainWindow):
         self.view_pix.set_image(composite_checker(shown, 8))
         self._set_frame_size_label(pix)
 
-    def _start_export(self) -> None:
-        if not self._video:
-            QMessageBox.information(self, "提示", "请先打开视频")
+    def _start_batch_export(self) -> None:
+        if self._batch and self._batch.isRunning():
+            self._status("批量导出已经在跑了")
             return
+        rows = self.queue.checked_indices()
+        if not rows:
+            QMessageBox.information(self, "提示", "先在队列里勾选要导出的视频")
+            return
+        out = self.out_dir.text().strip()
+        if not out:
+            QMessageBox.information(self, "提示", "请先选择导出目录")
+            return
+        try:
+            Path(out).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.critical(self, "导出目录不可用", str(exc))
+            return
+
         self._set_playing(False)
         self._cancel_prepare()
         if self._layout_worker and self._layout_worker.isRunning():
             self._layout_worker.cancel()
-        out = self.out_dir.text().strip()
-        if not out:
-            QMessageBox.information(self, "提示", "请选择导出目录")
-            return
-        Path(out).mkdir(parents=True, exist_ok=True)
+        self._save_item_state()
+
         settings = self.collect_settings()
-        if settings.matte_mode == "ai":
-            self._status("AI 导出可能较慢，首次还需下载模型…")
-        self.export_btn.setEnabled(False)
-        self.cancel_btn.setEnabled(True)
-        self.progress.setValue(0)
-        self._export = ExportWorker(self._video.path, settings, out)
-        self._export.progressed.connect(self._on_progress)
-        self._export.succeeded.connect(self._on_exported)
-        self._export.failed.connect(self._on_export_failed)
-        self._export.finished.connect(self._export_finished)
-        self._export.start()
+        skip_done = self.queue.skip_done.isChecked()
+        jobs: list[BatchItem] = []
+        for row in rows:
+            item = self._items[row]
+            if (
+                skip_done
+                and item.status == DONE
+                and item.out_root
+                and Path(item.out_root).is_dir()
+            ):
+                pass  # 保持完成状态，交给导出线程标记为跳过
+            else:
+                item.status = PENDING
+                item.progress = 0
+                item.message = ""
+                item.error = ""
+            jobs.append(item)
+        self.queue.refresh_all()
+        self._batch_rows = rows
+        self._batch_done = 0
+        if settings.matte_mode == "ai" and not model_ready(settings.ai_model):
+            spec = model_spec(settings.ai_model)
+            self._status(
+                f"开始批量导出 {len(jobs)} 个视频 · 首次使用会先下载 {spec.label.split('·')[0].strip()}"
+                f"（约 {spec.size_mb}MB）"
+            )
+        else:
+            self._status(f"开始批量导出 {len(jobs)} 个视频")
+        self.queue.set_busy(True)
+        self.queue.set_progress(0, f"准备导出 {len(jobs)} 个视频…")
+        self._set_panel_enabled(False)
+        self._batch = BatchWorker(jobs, settings, out, skip_done)
+        self._batch.itemStarted.connect(self._on_batch_item_started)
+        self._batch.itemProgress.connect(self._on_batch_item_progress)
+        self._batch.itemFinished.connect(self._on_batch_item_finished)
+        self._batch.allFinished.connect(self._on_batch_finished)
+        self._batch.start()
 
     def _cancel_export(self) -> None:
-        if self._export:
-            self._export.cancel()
+        if self._batch and self._batch.isRunning():
+            self._batch.cancel()
+            self.queue.set_progress(self.queue.progress.value(), "正在取消…")
             self._status("正在取消…")
+
+    def _on_batch_item_started(self, index: int) -> None:
+        row = self._batch_rows[index]
+        item = self._items[row]
+        self.queue.refresh_row(row)
+        self.queue.set_progress(
+            self._overall_percent(index, 0.0),
+            f"[{index + 1}/{len(self._batch_rows)}] {item.name}",
+        )
+        self._status(f"[{index + 1}/{len(self._batch_rows)}] 正在导出 {item.name}")
+
+    def _on_batch_item_progress(self, index: int, cur: int, total: int, msg: str) -> None:
+        row = self._batch_rows[index]
+        item = self._items[row]
+        total = max(total, 1)
+        item.progress = int(cur * 100 / total)
+        self.queue.refresh_row(row)
+        self.queue.set_progress(
+            self._overall_percent(index, cur / total),
+            f"[{index + 1}/{len(self._batch_rows)}] {item.name} · {msg}",
+        )
+        self._status(f"[{index + 1}/{len(self._batch_rows)}] {item.name} · {msg}")
+
+    def _on_batch_item_finished(self, index: int) -> None:
+        row = self._batch_rows[index]
+        item = self._items[row]
+        self.queue.refresh_row(row)
+        if item.status == DONE:
+            self._status(f"已导出 {item.name} → {item.out_root}")
+
+    def _on_batch_finished(self, summary: object) -> None:
+        self.queue.set_busy(False)
+        self._set_panel_enabled(True)
+        self.queue.refresh_all()
+        if not isinstance(summary, BatchSummary):
+            summary = BatchSummary(total=len(self._batch_rows))
+        self.queue.set_progress(100 if summary.done or summary.skipped else 0, summary.text())
+        self._status(f"批量导出结束 · {summary.text()}")
+        failed = [
+            self._items[row]
+            for row in self._batch_rows
+            if 0 <= row < len(self._items)
+            and self._items[row].status == FAILED
+            and self._items[row].error
+        ]
+        if failed:
+            lines = "\n".join(f"· {item.name}：{item.error[:80]}" for item in failed[:8])
+            more = f"\n… 另有 {len(failed) - 8} 个失败" if len(failed) > 8 else ""
+            QMessageBox.warning(
+                self, "批量导出有失败项", f"{len(failed)} 个视频导出失败：\n{lines}{more}"
+            )
+
+    def _overall_percent(self, index: int, fraction: float) -> int:
+        total = max(1, len(self._batch_rows))
+        return int(min(100, (index + max(0.0, min(1.0, fraction))) * 100 / total))
+
+    def _set_panel_enabled(self, enabled: bool) -> None:
+        """导出时锁住参数和队列，避免中途改设置导致结果对不上。"""
+        for widget in (
+            self.btn_ai,
+            self.btn_chroma,
+            self.model_combo,
+            self.pick_btn,
+            self.swatch,
+            self.key_all_btn,
+            self.crop_chk,
+            self.slider,
+            self.play_btn,
+        ):
+            widget.setEnabled(enabled)
+        if enabled:
+            self.slider.setEnabled(self._video is not None)
+            self.play_btn.setEnabled(self._video is not None)
+        self.queue.list.setEnabled(enabled)
+        panel = self.centralWidget().findChild(QScrollArea)
+        if panel is not None:
+            panel.setEnabled(enabled)
 
     def _on_progress(self, cur: int, total: int, msg: str) -> None:
         total = max(total, 1)
         self.progress.setValue(int(cur * 100 / total))
         self._status(msg)
 
-    def _on_exported(self, path: str) -> None:
-        self.progress.setValue(100)
-        self._status(f"已导出到 {path}")
-        QMessageBox.information(self, "导出完成", f"已写出：\n{path}")
-
-    def _on_export_failed(self, message: str) -> None:
-        QMessageBox.critical(self, "导出失败", message)
-        self._status(message)
-
-    def _export_finished(self) -> None:
-        self.export_btn.setEnabled(True)
-        self.cancel_btn.setEnabled(False)
-
     def _toggle_play(self) -> None:
         if not self._video:
-            self._status("请先打开视频")
+            self._status("请先在队列里选一个视频")
             return
-        if self._export and self._export.isRunning():
-            self._status("导出进行中，请稍后再播放")
+        if self._batch and self._batch.isRunning():
+            self._status("批量导出进行中，请稍后再播放")
             return
         if self._preparing:
             self._cancel_prepare()
@@ -2087,9 +2466,12 @@ class MainWindow(QMainWindow):
         if self._prep and self._prep.isRunning():
             self._prep.cancel()
             self._prep.wait(2000)
-        if self._export and self._export.isRunning():
-            self._export.cancel()
-            self._export.wait(2000)
+        if self._batch and self._batch.isRunning():
+            self._batch.cancel()
+            self._batch.wait(3000)
+        if self._probe and self._probe.isRunning():
+            self._probe.cancel()
+            self._probe.wait(2000)
         if self._preview and self._preview.isRunning():
             self._preview.wait(500)
         if self._video:
