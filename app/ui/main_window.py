@@ -580,6 +580,7 @@ class MainWindow(QMainWindow):
         self._prep_key: tuple | None = None
         self._playing = False
         self._preparing = False
+        self._prep_auto = False
         self._prep: PlaybackWorker | None = None
         self._layout: tuple | None = None
         self._saved_layout_key: tuple | None = None
@@ -593,6 +594,9 @@ class MainWindow(QMainWindow):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._run_preview)
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setSingleShot(True)
+        self._auto_timer.timeout.connect(self._run_auto_prepare)
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._play_tick)
         self._download_seq = 0
@@ -671,6 +675,12 @@ class MainWindow(QMainWindow):
         self.play_btn = QPushButton("播放")
         self.play_btn.setObjectName("playBtn")
         self.play_btn.clicked.connect(self._toggle_play)
+        self.auto_prep_chk = QCheckBox("导入后自动整理")
+        self.auto_prep_chk.setChecked(True)
+        self.auto_prep_chk.setToolTip(
+            "添加或选中视频后，按当前设置把所有抽帧整理成统一画布，整理完直接播放。\n"
+            "关闭时先显示单帧预览，点「播放」才开始整理。"
+        )
         self.loop_chk = QCheckBox("循环")
         self.loop_chk.setChecked(True)
         self.progress = QProgressBar()
@@ -679,7 +689,9 @@ class MainWindow(QMainWindow):
         self.progress.setFixedWidth(220)
         self.progress.setToolTip("准备动画、下载模型时的进度")
         play_row.addWidget(self.play_btn)
+        play_row.addWidget(self.auto_prep_chk)
         play_row.addWidget(self.loop_chk)
+        self.auto_prep_chk.toggled.connect(self._on_auto_prep_toggled)
         play_row.addStretch(1)
         play_row.addWidget(self.progress)
         center_l.addLayout(play_row)
@@ -1117,6 +1129,7 @@ class MainWindow(QMainWindow):
             self.queue.export_gif,
             self.queue.out_dir,
             self.loop_chk,
+            self.auto_prep_chk,
             self.model_combo,
         ):
             self._watch_profile(widget)
@@ -1296,6 +1309,7 @@ class MainWindow(QMainWindow):
             "outline_gradient": float(self.outline_gradient.value()),
             "export_gif": self.export_gif.isChecked(),
             "loop": self.loop_chk.isChecked(),
+            "auto_prepare": self.auto_prep_chk.isChecked(),
             "out_dir": self.out_dir.text().strip(),
         }
 
@@ -1344,6 +1358,7 @@ class MainWindow(QMainWindow):
         self.outline_gradient.setValue(float(snap["outline_gradient"]))  # type: ignore[arg-type]
         self.export_gif.setChecked(bool(snap["export_gif"]))
         self.loop_chk.setChecked(bool(snap["loop"]))
+        self.auto_prep_chk.setChecked(bool(snap["auto_prepare"]))
         self.out_dir.setText(str(snap["out_dir"]))
         self._sync_green_strength()
         self._on_mode()
@@ -1789,7 +1804,7 @@ class MainWindow(QMainWindow):
     def _unload_video(self) -> None:
         self._save_item_state()
         self._set_playing(False)
-        self._cancel_prepare()
+        self._cancel_prepare(refresh=False)
         self._current = None
         self._clip = None
         self._clip_key = None
@@ -1839,7 +1854,7 @@ class MainWindow(QMainWindow):
     def _load_item(self, item: BatchItem) -> None:
         self._save_item_state()
         self._set_playing(False)
-        self._cancel_prepare()
+        self._cancel_prepare(refresh=False)
         self._clip = None
         self._clip_key = None
         self._layout = None
@@ -1876,7 +1891,12 @@ class MainWindow(QMainWindow):
         self._update_info_label()
         self._status(f"已加载 {item.name}")
         self.slider.setEnabled(True)
+        if self._auto_prep_enabled():
+            # 先清掉上一个视频的画面，免得整理期间还停着旧图
+            self.view_matte.set_placeholder("按当前设置整理中…")
+            self.view_pix.set_placeholder("按当前设置整理中…")
         self._schedule_preview()
+        self._schedule_auto_prepare(400)
 
     def _update_info_label(self) -> None:
         item = self._current
@@ -1893,7 +1913,7 @@ class MainWindow(QMainWindow):
         if not self._video:
             return
         self._set_playing(False)
-        self._cancel_prepare()
+        self._cancel_prepare(refresh=False)
         self._clip = None
         self._clip_key = None
         self._indices = self._video.sample_indices(float(self.fps.value()))
@@ -1989,7 +2009,7 @@ class MainWindow(QMainWindow):
         if self._playing or self._preparing:
             if key != self._clip_key and key != self._prep_key:
                 self._set_playing(False)
-                self._cancel_prepare()
+                self._cancel_prepare(refresh=False)
             elif self._playing and self._clip and key == self._clip_key:
                 return
             elif self._preparing and key == self._prep_key:
@@ -1998,10 +2018,79 @@ class MainWindow(QMainWindow):
             self._clip = None
         if self._clip and key == self._clip_key:
             self._show_clip_frame(min(self.slider.value(), len(self._clip[2]) - 1))
+            self._auto_timer.stop()
             return
+        # 改参数只重画当前帧；自动整理只在导入、切换视频或重新勾选时触发，避免调参时反复重跑整段
         self._timer.start(160)
 
+    def _auto_prep_enabled(self) -> bool:
+        chk = getattr(self, "auto_prep_chk", None)
+        return bool(chk is not None and chk.isChecked())
+
+    def _on_auto_prep_toggled(self, on: bool) -> None:
+        self._touch_profiles()
+        if not on:
+            self._auto_timer.stop()
+            if self._preparing and self._prep_auto:
+                self._cancel_prepare()
+                self._status("已关闭自动整理")
+                return
+            if self._clip is not None:
+                # 回到手动模式：停下整段播放，改回单帧预览
+                self._set_playing(False)
+                self._clip = None
+                self._clip_key = None
+                if self._video:
+                    self._timer.start(120)
+                self._status("已关闭自动整理：点「播放」才会按当前设置整理整段")
+            return
+        if self._video and not self._playing:
+            self._schedule_auto_prepare(300)
+            self._status("已开启自动整理：导入或切换视频后按当前设置整理并直接播放")
+
+    def _schedule_auto_prepare(self, delay: int = 800) -> None:
+        """导入或改完参数后，等界面静下来再按当前设置整理整段动画。"""
+        if not self._auto_prep_enabled():
+            self._auto_timer.stop()
+            return
+        if not self._video or not self._indices:
+            self._auto_timer.stop()
+            return
+        if self._batch and self._batch.isRunning():
+            return
+        if self._clip and self._clip_key == self._settings_key():
+            self._auto_timer.stop()
+            return
+        self._auto_timer.start(delay)
+
+    def _run_auto_prepare(self) -> None:
+        if not self._auto_prep_enabled():
+            return
+        if not self._video or not self._indices:
+            return
+        if self._batch and self._batch.isRunning():
+            return
+        if self._playing or self._preparing:
+            return
+        if download_state().active:
+            # 模型还在下载时先不抢线程，下载结束后 _poll_download 会再排一次
+            return
+        if self._preview and self._preview.isRunning():
+            # 单帧预览还在跑，等它结束再整段整理，不然两处一起抠像会互相拖慢
+            self._auto_timer.start(300)
+            return
+        key = self._settings_key()
+        if self._clip and self._clip_key == key:
+            return
+        self._start_prepare(key, auto=True)
+
     def _run_preview(self) -> None:
+        if self._preparing:
+            # 正在整段整理，单帧预览会和它抢同一个线程
+            return
+        if self._batch and self._batch.isRunning():
+            # 批量导出时不再跑单帧抠像，免得两处抢模型和内存
+            return
         if not self._video or not self._indices:
             return
         idx = self._indices[min(self.slider.value(), len(self._indices) - 1)]
@@ -2013,6 +2102,9 @@ class MainWindow(QMainWindow):
         orig = bgr[:, :, ::-1].copy()
         self.view_orig.set_image(orig)
         self.view_orig.set_crop_rect(self._crop if self.crop_chk.isChecked() else None)
+        if self._auto_timer.isActive():
+            # 马上就要整段自动整理，这一帧的抠像交给它，避免模型跑两遍
+            return
         settings = self.collect_settings()
         self._preview_gen += 1
         gen = self._preview_gen
@@ -2104,6 +2196,11 @@ class MainWindow(QMainWindow):
     def _ensure_layout(self) -> None:
         if not self._video:
             return
+        if self._auto_prep_enabled() and not self._playing:
+            # 自动整理会自己算统一画布，不必再单独跑一遍全片
+            return
+        if self._preparing:
+            return
         key = self._layout_key()
         if self._saved_layout_key == key and self._layout:
             return
@@ -2166,6 +2263,12 @@ class MainWindow(QMainWindow):
         if self._preview and self._preview.isRunning():
             self.view_matte.set_placeholder(state.message)
             self.view_pix.set_placeholder(state.message)
+        if state.active or not self._video or self._preparing or self._playing:
+            return
+        # 模型下载完（例如自动整理时被下载挡住）后接着整理
+        settings = self.collect_settings()
+        if settings.matte_mode == "chroma" or model_ready(settings.ai_model):
+            self._schedule_auto_prepare(400)
 
     def _show_preview(self, orig: np.ndarray, matted: np.ndarray, pix: np.ndarray) -> None:
         self.view_orig.set_image(orig)
@@ -2194,7 +2297,7 @@ class MainWindow(QMainWindow):
             return
 
         self._set_playing(False)
-        self._cancel_prepare()
+        self._cancel_prepare(refresh=False)
         if self._layout_worker and self._layout_worker.isRunning():
             self._layout_worker.cancel()
         self._save_item_state()
@@ -2281,6 +2384,7 @@ class MainWindow(QMainWindow):
             summary = BatchSummary(total=len(self._batch_rows))
         self.queue.set_progress(100 if summary.done or summary.skipped else 0, summary.text())
         self._status(f"批量导出结束 · {summary.text()}")
+        self._schedule_auto_prepare(600)
         failed = [
             self._items[row]
             for row in self._batch_rows
@@ -2311,6 +2415,8 @@ class MainWindow(QMainWindow):
             self.crop_chk,
             self.slider,
             self.play_btn,
+            self.auto_prep_chk,
+            self.loop_chk,
         ):
             widget.setEnabled(enabled)
         if enabled:
@@ -2334,8 +2440,9 @@ class MainWindow(QMainWindow):
             self._status("批量导出进行中，请稍后再播放")
             return
         if self._preparing:
+            auto = self._prep_auto
             self._cancel_prepare()
-            self._status("已停止准备动画")
+            self._status("已停止自动整理" if auto else "已停止准备动画")
             return
         if self._playing:
             self._set_playing(False)
@@ -2348,17 +2455,22 @@ class MainWindow(QMainWindow):
             return
         self._start_prepare(key)
 
-    def _start_prepare(self, key: tuple) -> None:
+    def _start_prepare(self, key: tuple, auto: bool = False) -> None:
         if self._layout_worker and self._layout_worker.isRunning():
             self._layout_worker.cancel()
+        self._auto_timer.stop()
         self._preparing = True
+        self._prep_auto = auto
         self._prep_key = key
-        self.play_btn.setText("停止")
+        self.play_btn.setText("停止整理" if auto else "停止")
         self.progress.setValue(0)
         settings = self.collect_settings()
+        prefix = "自动整理" if auto else "准备动画"
         if settings.matte_mode == "ai" and not model_ready(settings.ai_model):
             spec = model_spec(settings.ai_model)
-            self._status(f"正在下载 {spec.label}（约 {spec.size_mb}MB），完成后准备动画")
+            self._status(f"正在下载 {spec.label}（约 {spec.size_mb}MB），完成后{prefix}")
+        elif auto:
+            self._status("正在按当前设置自动整理全部抽帧，整理完直接播放")
         else:
             self._status("正在按统一画布准备全部抽帧，准备好后自动播放")
         self._prep = PlaybackWorker(self._video.path, settings)  # type: ignore[union-attr]
@@ -2367,18 +2479,45 @@ class MainWindow(QMainWindow):
         self._prep.failed.connect(self._on_clip_failed)
         self._prep.start()
 
-    def _cancel_prepare(self) -> None:
+    def _release_prep(self, worker: QThread | None) -> None:
+        """放下对整理线程的引用。线程还在跑就先挂到 retired，避免析构运行中的 QThread。"""
+        self._prep = None
+        if worker is None or worker.isFinished():
+            return
+        self._retire_thread(worker)
+
+    def _cancel_prepare(self, refresh: bool = True) -> None:
         self._preparing = False
         self._prep_key = None
-        if self._prep:
-            self._prep.cancel()
+        self._prep_auto = False
+        self._auto_timer.stop()
+        worker = self._prep
+        if worker is not None:
+            worker.cancel()
+            # 取消的线程还可能把 ready/failed 发出来，先断开，免得它覆盖新的整理结果
+            try:
+                worker.progressed.disconnect()
+                worker.ready.disconnect()
+                worker.failed.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        self._release_prep(worker)
         if not self._playing:
             self.play_btn.setText("播放")
+            if refresh and self._video and not (self._batch and self._batch.isRunning()):
+                # 停掉整理后补一张单帧预览，不让画面卡在「整理中」
+                self._timer.start(200)
 
     def _on_clip_ready(self, clip: object) -> None:
+        if self.sender() is not self._prep:
+            return
+        auto = self._prep_auto
         self._preparing = False
+        self._prep_auto = False
+        self._release_prep(self._prep)
         if self._prep_key != self._settings_key():
             self.play_btn.setText("播放")
+            self._schedule_auto_prepare()
             return
         if not isinstance(clip, tuple) or len(clip) != 3 or not clip[2]:
             self.play_btn.setText("播放")
@@ -2392,12 +2531,23 @@ class MainWindow(QMainWindow):
         self.slider.blockSignals(False)
         self._show_clip_frame(0)
         self._set_playing(True)
-        self._status(f"播放中 · {len(clip[2])} 帧 · 统一画布")
+        prefix = "自动整理完成" if auto else "播放中"
+        self._status(f"{prefix} · {len(clip[2])} 帧 · 统一画布")
 
     def _on_clip_failed(self, message: str) -> None:
+        if self.sender() is not self._prep:
+            return
+        auto = self._prep_auto
         self._preparing = False
+        self._prep_auto = False
+        self._release_prep(self._prep)
         self.play_btn.setText("播放")
         self._status(message)
+        if auto:
+            # 自动整理失败不弹窗打断，只留在状态栏和画面上
+            self.view_pix.set_placeholder(message)
+            self._set_wait_text(message)
+            return
         QMessageBox.critical(self, "无法播放", message)
 
     def _set_playing(self, on: bool) -> None:
@@ -2460,12 +2610,16 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._set_playing(False)
+        self._auto_timer.stop()
         if self._layout_worker and self._layout_worker.isRunning():
             self._layout_worker.cancel()
             self._layout_worker.wait(2000)
         if self._prep and self._prep.isRunning():
             self._prep.cancel()
             self._prep.wait(2000)
+        for thread in list(self._retired_threads):
+            if thread.isRunning():
+                thread.wait(2000)
         if self._batch and self._batch.isRunning():
             self._batch.cancel()
             self._batch.wait(3000)

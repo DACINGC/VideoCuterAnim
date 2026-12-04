@@ -64,6 +64,7 @@ def recommended_settings() -> dict[str, object]:
         "outline_gradient": 70.0,
         "export_gif": True,
         "loop": True,
+        "auto_prepare": True,
         "out_dir": default_output_dir(),
     }
 
@@ -127,6 +128,7 @@ def coerce_settings(raw: object) -> dict[str, object] | None:
         "outline",
         "export_gif",
         "loop",
+        "auto_prepare",
     ):
         base[key] = _as_bool(raw.get(key), bool(base[key]))
     out_dir = raw.get("out_dir")
