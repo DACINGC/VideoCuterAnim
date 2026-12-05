@@ -47,7 +47,7 @@ STATUS_COLOR = {
     SKIPPED: "#9aa0a8",
 }
 
-ROW_HEIGHT = 54
+ROW_HEIGHT = 78
 THUMB_W, THUMB_H = 72, 42
 
 
@@ -106,10 +106,26 @@ class QueueRow(QWidget):
         self.bar.setVisible(False)
         text_box.addWidget(self.bar)
 
+        prep_row = QHBoxLayout()
+        prep_row.setContentsMargins(0, 0, 0, 0)
+        prep_row.setSpacing(6)
+        self.prep_label = QLabel("整理中")
+        self.prep_label.setMinimumWidth(48)
+        self.prep_label.setToolTip("这条视频的整理进度")
+        self.prep_bar = QProgressBar()
+        self.prep_bar.setRange(0, 100)
+        self.prep_bar.setValue(0)
+        self.prep_bar.setTextVisible(False)
+        self.prep_bar.setFixedHeight(8)
+        self.prep_bar.setToolTip("这条视频的整理进度")
+        prep_row.addWidget(self.prep_label, 0)
+        prep_row.addWidget(self.prep_bar, 1)
+        text_box.addLayout(prep_row)
+
         layout.addLayout(text_box, 1)
 
         # 除勾选框外都把鼠标事件交给列表，点哪一行都能选中
-        for widget in (self.thumb, self.name, self.info, self.status, self.bar):
+        for widget in (self.thumb, self.name, self.info, self.status, self.bar, self.prep_label, self.prep_bar):
             widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
     def update_from(self, item: BatchItem) -> None:
@@ -131,6 +147,15 @@ class QueueRow(QWidget):
         self.bar.setVisible(running)
         if running:
             self.bar.setValue(item.progress)
+        done = item.prep_state == "ready"
+        self.prep_label.setText("完成" if done else "整理中")
+        color = "#7ddc9c" if done else "#e2b15a"
+        self.prep_label.setStyleSheet(f"font-size:12px; font-weight:700; color:{color};")
+        self.prep_bar.setValue(100 if done else max(0, min(100, int(item.prep_progress))))
+        self.prep_bar.setStyleSheet(
+            "QProgressBar { background:#2b2e33; border:none; border-radius:3px; }"
+            f"QProgressBar::chunk {{ background:{color}; border-radius:3px; }}"
+        )
         self._elide()
 
     def resizeEvent(self, event) -> None:  # noqa: ANN001

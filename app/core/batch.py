@@ -48,6 +48,11 @@ class BatchItem:
     frame_count: int = 0
     thumb: np.ndarray | None = None
     error: str = ""
+    prep_state: str = ""
+    prep_progress: int = 0
+    baked_crop_rect: BBox | None = None
+    baked_crop_enabled: bool = False
+    baked_chroma: tuple[int, int, int] | None = None
 
     @property
     def probed(self) -> bool:
@@ -138,12 +143,17 @@ def unique_stem(stem: str, used: set[str]) -> str:
 
 
 def item_settings(base: Settings, item: BatchItem) -> Settings:
-    """全队列共用的参数 + 这个视频自己的裁切框和幕布色。"""
-    return replace(
-        base,
-        crop_rect=item.crop_rect if item.crop_enabled else None,
-        chroma_color=tuple(int(c) for c in item.chroma_color),  # type: ignore[arg-type]
-    )
+    """全队列共用的参数 + 这条视频整理时用的裁切框和幕布色。
+
+    界面上改过但还没重新整理的裁切和取色不参与导出，这样导出和画面一致。
+    """
+    if item.baked_chroma is not None:
+        chroma = tuple(int(channel) for channel in item.baked_chroma)
+        crop = item.baked_crop_rect if item.baked_crop_enabled else None
+    else:
+        chroma = tuple(int(channel) for channel in item.chroma_color)
+        crop = item.crop_rect if item.crop_enabled else None
+    return replace(base, crop_rect=crop, chroma_color=chroma)
 
 
 def export_items(

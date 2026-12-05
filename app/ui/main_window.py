@@ -528,10 +528,11 @@ class PlaybackWorker(QThread):
     ready = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, video_path: str, settings: Settings) -> None:
+    def __init__(self, video_path: str, settings: Settings, key: tuple = ()) -> None:
         super().__init__()
         self.video_path = video_path
         self.settings = settings
+        self.key = key
         self._cancel = Event()
 
     def cancel(self) -> None:
@@ -582,6 +583,12 @@ class MainWindow(QMainWindow):
         self._preparing = False
         self._prep_auto = False
         self._prep: PlaybackWorker | None = None
+        self._clip_cache: dict[str, tuple[tuple, tuple]] = {}
+        self._prep_queue: list[str] = []
+        self._interrupted_path: str | None = None
+        self._baked: dict[str, object] | None = None
+        self._applying_config = False
+        self._prep_forced = False
         self._layout: tuple | None = None
         self._saved_layout_key: tuple | None = None
         self._layout_worker: LayoutWorker | None = None
@@ -596,7 +603,10 @@ class MainWindow(QMainWindow):
         self._timer.timeout.connect(self._run_preview)
         self._auto_timer = QTimer(self)
         self._auto_timer.setSingleShot(True)
-        self._auto_timer.timeout.connect(self._run_auto_prepare)
+        self._auto_timer.timeout.connect(self._pump_prep)
+        self._resume_timer = QTimer(self)
+        self._resume_timer.setSingleShot(True)
+        self._resume_timer.timeout.connect(self._resume_interrupted)
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._play_tick)
         self._download_seq = 0
@@ -609,11 +619,15 @@ class MainWindow(QMainWindow):
         self._profile_timer.timeout.connect(self._persist_last)
 
         self._build_ui()
+        self._applying_config = True
         if self._store.last:
             self._apply_snapshot(self._store.last)
             self._status("已恢复上次的设置。将视频拖入窗口，或点击打开")
         else:
             self._apply_preset("pixel")
+        self._applying_config = False
+        self._baked = self._processing_snapshot()
+        self._refresh_config_banner()
         self._persist_last()
 
     def _build_ui(self) -> None:
@@ -651,6 +665,28 @@ class MainWindow(QMainWindow):
         self.info_label = QLabel("未加载视频")
         self.info_label.setStyleSheet("color:#9aa0a8;")
         center_l.addWidget(self.info_label)
+        self.config_bar = QWidget()
+        self.config_bar.setObjectName("configBar")
+        self.config_bar.setVisible(False)
+        self.config_bar.setStyleSheet(
+            "QWidget#configBar { background:#3a2f14; border:1px solid #e2b15a; border-radius:6px; }"
+        )
+        config_l = QHBoxLayout(self.config_bar)
+        config_l.setContentsMargins(10, 6, 8, 6)
+        config_l.setSpacing(8)
+        self.config_note = QLabel("参数已改，画面和导出仍用上次整理的配置")
+        self.config_note.setWordWrap(True)
+        self.config_note.setStyleSheet("color:#f3ddb0; font-weight:600; background:transparent;")
+        self.reprocess_btn = QPushButton("按当前配置重新整理")
+        self.reprocess_btn.setToolTip("用右边现在的参数，把队列里的视频全部重新整理")
+        self.reprocess_btn.clicked.connect(self._reprocess_with_current)
+        self.restore_btn = QPushButton("恢复旧配置")
+        self.restore_btn.setToolTip("把参数改回上次整理时用的配置，画面保持不变")
+        self.restore_btn.clicked.connect(self._restore_baked_config)
+        config_l.addWidget(self.config_note, 1)
+        config_l.addWidget(self.reprocess_btn, 0)
+        config_l.addWidget(self.restore_btn, 0)
+        center_l.addWidget(self.config_bar)
         top_row = QHBoxLayout()
         self.view_orig = ImageView("原片", interactive=True)
         self.view_matte = ImageView("抠像")
@@ -678,16 +714,19 @@ class MainWindow(QMainWindow):
         self.auto_prep_chk = QCheckBox("导入后自动整理")
         self.auto_prep_chk.setChecked(True)
         self.auto_prep_chk.setToolTip(
-            "添加或选中视频后，按当前设置把所有抽帧整理成统一画布，整理完直接播放。\n"
-            "关闭时先显示单帧预览，点「播放」才开始整理。"
+            "每导入一个视频就按当前设置排队整理，不用点进该视频。\n"
+            "整理结果会留在这条视频上，切走再点回来直接播放。\n"
+            "改了参数后，对不上的结果会失效；重新勾选会把还没整理好的视频再排队。\n"
+            "关闭时只在点「播放」后整理当前视频。"
         )
         self.loop_chk = QCheckBox("循环")
         self.loop_chk.setChecked(True)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
+        self.progress.setFormat("总进度 %p%")
         self.progress.setFixedWidth(220)
-        self.progress.setToolTip("准备动画、下载模型时的进度")
+        self.progress.setToolTip("队列里所有视频的整理总进度。每条视频自己的进度在左边队列里。")
         play_row.addWidget(self.play_btn)
         play_row.addWidget(self.auto_prep_chk)
         play_row.addWidget(self.loop_chk)
@@ -1148,6 +1187,11 @@ class MainWindow(QMainWindow):
 
     def _on_frame_scale(self, value: int) -> None:
         self.frame_scale_label.setText(f"{value}%")
+        if self._applying_config:
+            return
+        self._refresh_config_banner()
+        if self._config_dirty():
+            return
         if not self._rescale_current():
             self._schedule_preview()
 
@@ -1648,7 +1692,8 @@ class MainWindow(QMainWindow):
             return
         for item in self._items:
             item.chroma_color = self._chroma
-        self._status(f"已把 RGB{tuple(self._chroma)} 用到 {len(self._items)} 个视频")
+        self._refresh_config_banner()
+        self._status(f"已把 RGB{tuple(self._chroma)} 用到 {len(self._items)} 个视频。要更新画面请点「按当前配置重新整理」")
 
     def _toggle_crop(self, on: bool) -> None:
         self.view_orig.crop_mode = on and not self.pick_btn.isChecked()
@@ -1719,16 +1764,24 @@ class MainWindow(QMainWindow):
                 path=path,
                 name=Path(path).name,
                 chroma_color=tuple(self._chroma),  # type: ignore[arg-type]
+                baked_chroma=tuple(self._chroma),  # type: ignore[arg-type]
             )
             self._items.append(item)
             added.append((len(self._items) - 1, item))
         if not added:
             self._status("这些视频已经在队列里了")
             return False
-        self.queue.set_items(self._items, keep_current=added[0][0])
+        # 已经在看某个视频时，不要跳到新行，否则会把正在整理的那条掐掉
+        previous = self.queue.current_index()
+        keep = previous if 0 <= previous < len(self._items) else added[0][0]
+        self.queue.set_items(self._items, keep_current=keep)
         self._restart_probe()
+        if self._auto_prep_enabled():
+            self._enqueue_prep([item.path for _, item in added])
         skipped = len(found) - len(added)
         text = f"已加入 {len(added)} 个视频"
+        if self._auto_prep_enabled():
+            text += "，已按上次确定的配置排队整理"
         if skipped:
             text += f"，{skipped} 个已在队列中"
         self._status(text)
@@ -1772,12 +1825,21 @@ class MainWindow(QMainWindow):
         if not rows:
             self._status("先在队列里选中要移除的行")
             return
+        removed = [self._items[index] for index in rows if 0 <= index < len(self._items)]
+        removed_paths = {item.path.casefold() for item in removed}
+        for item in removed:
+            self._clip_cache.pop(item.path.casefold(), None)
+        self._prep_queue = [path for path in self._prep_queue if path.casefold() not in removed_paths]
+        if self._prep and self._prep.video_path.casefold() in removed_paths:
+            self._cancel_prepare(refresh=False)
         for index in sorted(rows, reverse=True):
             if 0 <= index < len(self._items):
                 self._items.pop(index)
         self._unload_video()
         self.queue.set_items(self._items, keep_current=0 if self._items else -1)
         self._restart_probe()
+        self._pump_prep()
+        self._refresh_overall_progress()
         self._status(f"已移除 {len(rows)} 个视频")
 
     def _clear_queue(self) -> None:
@@ -1795,16 +1857,23 @@ class MainWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        self._prep_queue.clear()
+        self._prep_forced = False
+        self._clip_cache.clear()
+        self._interrupted_path = None
+        self._resume_timer.stop()
+        self._cancel_prepare(refresh=False)
         self._items.clear()
         self._unload_video()
         self.queue.set_items(self._items)
         self._restart_probe()
+        self._refresh_overall_progress()
         self._status("队列已清空")
 
     def _unload_video(self) -> None:
         self._save_item_state()
         self._set_playing(False)
-        self._cancel_prepare(refresh=False)
+        # 切走或清空选择时，不要停掉别的视频正在做的整理
         self._current = None
         self._clip = None
         self._clip_key = None
@@ -1854,7 +1923,6 @@ class MainWindow(QMainWindow):
     def _load_item(self, item: BatchItem) -> None:
         self._save_item_state()
         self._set_playing(False)
-        self._cancel_prepare(refresh=False)
         self._clip = None
         self._clip_key = None
         self._layout = None
@@ -1887,16 +1955,10 @@ class MainWindow(QMainWindow):
         self.crop_chk.blockSignals(False)
         self.view_orig.set_crop_rect(self._crop)
         self.view_orig.crop_mode = item.crop_enabled and not self.pick_btn.isChecked()
-        self._rebuild_timeline()
+        self._reset_timeline_slider()
         self._update_info_label()
-        self._status(f"已加载 {item.name}")
         self.slider.setEnabled(True)
-        if self._auto_prep_enabled():
-            # 先清掉上一个视频的画面，免得整理期间还停着旧图
-            self.view_matte.set_placeholder("按当前设置整理中…")
-            self.view_pix.set_placeholder("按当前设置整理中…")
-        self._schedule_preview()
-        self._schedule_auto_prepare(400)
+        self._reveal_current()
 
     def _update_info_label(self) -> None:
         item = self._current
@@ -1910,20 +1972,31 @@ class MainWindow(QMainWindow):
         )
 
     def _rebuild_timeline(self) -> None:
-        if not self._video:
+        if not self._video or self._applying_config:
+            return
+        self._refresh_config_banner()
+        if (
+            self._current is not None
+            and self._clip is not None
+            and self._clip_key == self._item_key(self._current)
+        ):
             return
         self._set_playing(False)
-        self._cancel_prepare(refresh=False)
         self._clip = None
         self._clip_key = None
-        self._indices = self._video.sample_indices(float(self.fps.value()))
+        self._reset_timeline_slider()
+        self._schedule_preview()
+
+    def _reset_timeline_slider(self) -> None:
+        if not self._video:
+            return
+        self._indices = self._video.sample_indices(self._active_fps())
         self.slider.blockSignals(True)
         self.slider.setMinimum(0)
         self.slider.setMaximum(max(0, len(self._indices) - 1))
         self.slider.setValue(0)
         self.slider.blockSignals(False)
         self._update_frame_label()
-        self._schedule_preview()
 
     def _update_frame_label(self) -> None:
         n = len(self._indices)
@@ -1965,11 +2038,207 @@ class MainWindow(QMainWindow):
             outline_gradient=self.outline_gradient.value(),
         )
 
-    def _settings_key(self) -> tuple:
-        settings = self.collect_settings()
+    _PROCESS_KEYS = (
+        "mode",
+        "model",
+        "hue",
+        "sat",
+        "val",
+        "feather",
+        "spill",
+        "choke",
+        "fps",
+        "align",
+        "padding",
+        "pixelate",
+        "height",
+        "colors",
+        "hard_alpha",
+        "manual_key",
+        "strip_green",
+        "strip_green_strength",
+        "min_alpha",
+        "despeckle",
+        "denoise_pixels",
+        "denoise_color",
+        "frame_scale",
+        "outline",
+        "outline_color",
+        "outline_width",
+        "outline_opacity",
+        "outline_gradient",
+    )
+
+    def _processing_snapshot(self) -> dict[str, object]:
+        """会影响整理画面的参数。幕布色和裁切框按视频另存。"""
+        src = self._capture_snapshot()
+        snap: dict[str, object] = {}
+        for key in self._PROCESS_KEYS:
+            value = src[key]
+            snap[key] = list(value) if isinstance(value, list) else value
+        return snap
+
+    def _active_fps(self) -> float:
+        if self._baked is not None:
+            return max(1.0, float(self._baked["fps"]))  # type: ignore[arg-type]
+        return max(1.0, float(self.fps.value()))
+
+    def _bake_item(self, item: BatchItem) -> None:
+        item.baked_crop_enabled = bool(item.crop_enabled)
+        item.baked_crop_rect = item.crop_rect
+        item.baked_chroma = tuple(int(channel) for channel in item.chroma_color)
+
+    def _item_config_dirty(self, item: BatchItem) -> bool:
+        live_crop = item.crop_rect if item.crop_enabled else None
+        baked_crop = item.baked_crop_rect if item.baked_crop_enabled else None
+        if live_crop != baked_crop or bool(item.crop_enabled) != bool(item.baked_crop_enabled):
+            return True
+        if item.baked_chroma is None:
+            return False
+        live = tuple(int(channel) for channel in item.chroma_color)
+        baked = tuple(int(channel) for channel in item.baked_chroma)
+        return live != baked
+
+    def _config_dirty(self) -> bool:
+        if self._baked is None or self._applying_config:
+            return False
+        self._save_item_state()
+        if self._processing_snapshot() != self._baked:
+            return True
+        return any(self._item_config_dirty(item) for item in self._items)
+
+    def _refresh_config_banner(self) -> None:
+        bar = getattr(self, "config_bar", None)
+        if bar is None:
+            return
+        bar.setVisible(self._config_dirty())
+
+    def _settings_from_baked(self, item: BatchItem | None) -> Settings:
+        snap = self._baked if self._baked is not None else self._processing_snapshot()
+        chroma = tuple(int(channel) for channel in self._chroma)
+        crop = None
+        if item is not None and item.baked_chroma is not None:
+            chroma = tuple(int(channel) for channel in item.baked_chroma)
+            crop = item.baked_crop_rect if item.baked_crop_enabled else None
+        elif item is not None:
+            chroma = tuple(int(channel) for channel in item.chroma_color)
+            crop = item.crop_rect if item.crop_enabled else None
+        outline = snap["outline_color"]
+        outline_color = (
+            tuple(int(channel) for channel in outline)  # type: ignore[union-attr]
+            if isinstance(outline, (list, tuple))
+            else (0, 0, 0)
+        )
+        return Settings(
+            matte_mode="chroma" if snap["mode"] == "chroma" else "ai",  # type: ignore[arg-type]
+            chroma_color=chroma,  # type: ignore[arg-type]
+            hue_tol=int(snap["hue"]),  # type: ignore[arg-type]
+            sat_tol=int(snap["sat"]),  # type: ignore[arg-type]
+            val_tol=int(snap["val"]),  # type: ignore[arg-type]
+            feather=int(snap["feather"]),  # type: ignore[arg-type]
+            spill_strength=int(snap["spill"]),  # type: ignore[arg-type]
+            choke=int(snap["choke"]),  # type: ignore[arg-type]
+            strip_green=bool(snap["strip_green"]),
+            strip_green_strength=int(snap["strip_green_strength"]),  # type: ignore[arg-type]
+            min_alpha=int(snap["min_alpha"]),  # type: ignore[arg-type]
+            despeckle=int(snap["despeckle"]),  # type: ignore[arg-type]
+            denoise_pixels=int(snap["denoise_pixels"]),  # type: ignore[arg-type]
+            denoise_color=int(snap["denoise_color"]),  # type: ignore[arg-type]
+            manual_key=bool(snap["manual_key"]),
+            ai_model=str(snap["model"]),
+            target_fps=float(snap["fps"]),  # type: ignore[arg-type]
+            crop_rect=crop,
+            align=str(snap["align"]),  # type: ignore[arg-type]
+            padding=int(snap["padding"]),  # type: ignore[arg-type]
+            pixelate=bool(snap["pixelate"]),
+            target_height=int(snap["height"]),  # type: ignore[arg-type]
+            palette_colors=int(snap["colors"]),  # type: ignore[arg-type]
+            hard_alpha=bool(snap["hard_alpha"]),
+            export_gif=self.export_gif.isChecked(),
+            frame_scale=int(snap["frame_scale"]),  # type: ignore[arg-type]
+            outline=bool(snap["outline"]),
+            outline_color=outline_color,  # type: ignore[arg-type]
+            outline_width=float(snap["outline_width"]),  # type: ignore[arg-type]
+            outline_opacity=float(snap["outline_opacity"]),  # type: ignore[arg-type]
+            outline_gradient=float(snap["outline_gradient"]),  # type: ignore[arg-type]
+        )
+
+    def _restore_items_from_bake(self) -> None:
+        for item in self._items:
+            item.crop_enabled = bool(item.baked_crop_enabled)
+            item.crop_rect = item.baked_crop_rect
+            if item.baked_chroma is not None:
+                item.chroma_color = tuple(int(channel) for channel in item.baked_chroma)
+        if self._current is None:
+            return
+        self._chroma = tuple(int(channel) for channel in self._current.chroma_color)
+        self._update_swatch()
+        self._crop = self._current.crop_rect if self._current.crop_enabled else None
+        self.crop_chk.blockSignals(True)
+        self.crop_chk.setChecked(self._current.crop_enabled)
+        self.crop_chk.blockSignals(False)
+        self.view_orig.set_crop_rect(self._crop)
+        self.view_orig.crop_mode = self._current.crop_enabled and not self.pick_btn.isChecked()
+
+    def _restore_baked_config(self) -> None:
+        if not self._baked:
+            self._status("还没有可恢复的配置")
+            return
+        merged = self._capture_snapshot()
+        merged.update(self._baked)
+        self._applying_config = True
+        try:
+            self._apply_snapshot(merged)
+            self._restore_items_from_bake()
+        finally:
+            self._applying_config = False
+        self._refresh_config_banner()
+        self._status("已恢复到上次整理的配置，画面保持不变")
+
+    def _reprocess_with_current(self) -> None:
+        if self._batch and self._batch.isRunning():
+            self._status("批量导出进行中，请稍后再整理")
+            return
+        self._save_item_state()
+        self._baked = self._processing_snapshot()
+        for item in self._items:
+            self._bake_item(item)
+        self._set_playing(False)
+        self._clip_cache.clear()
+        self._clip = None
+        self._clip_key = None
+        self._prep_queue.clear()
+        self._resume_timer.stop()
+        self._interrupted_path = None
+        if self._prep is not None:
+            running = self._item_by_path(self._prep.video_path)
+            if running is not None:
+                self._mark_prep(running, "")
+            self._cancel_prepare(refresh=False)
+        for item in self._items:
+            item.prep_state = ""
+            item.prep_progress = 0
+        if self._items:
+            self.queue.refresh_all()
+        self._refresh_overall_progress()
+        if self._video is not None:
+            self._reset_timeline_slider()
+        self._refresh_config_banner()
+        self._prep_forced = True
+        self._enqueue_prep([item.path for item in self._items], forced=True)
+        if self._current is not None and self._video is not None:
+            self._reveal_current()
+        self._status("已按当前配置重新整理")
+
+    def _settings_for_item(self, item: BatchItem) -> Settings:
+        """整理和导出都用上次确定的配置，不用界面上还没确认的草稿。"""
+        return self._settings_from_baked(item)
+
+    def _item_key(self, item: BatchItem) -> tuple:
+        settings = self._settings_for_item(item)
         return (
-            self._video.path if self._video else "",
-            tuple(self._indices),
+            item.path,
+            round(float(settings.target_fps), 3),
             settings.matte_mode,
             settings.chroma_color,
             settings.manual_key,
@@ -2001,27 +2270,94 @@ class MainWindow(QMainWindow):
             settings.denoise_color,
         )
 
-    def _schedule_preview(self) -> None:
-        self._update_frame_label()
-        if not self._video:
+    def _settings_key(self) -> tuple:
+        if self._current is not None:
+            return self._item_key(self._current)
+        return ("",)
+
+    def _same_path(self, left: str, right: str) -> bool:
+        return left.casefold() == right.casefold()
+
+    def _item_by_path(self, path: str) -> BatchItem | None:
+        folded = path.casefold()
+        for item in self._items:
+            if item.path.casefold() == folded:
+                return item
+        return None
+
+    def _mark_prep(self, item: BatchItem, state: str) -> None:
+        progress = item.prep_progress
+        if state == "ready":
+            progress = 100
+        elif state != "running":
+            progress = 0
+        if item.prep_state == state and item.prep_progress == progress:
             return
-        key = self._settings_key()
-        if self._playing or self._preparing:
-            if key != self._clip_key and key != self._prep_key:
-                self._set_playing(False)
-                self._cancel_prepare(refresh=False)
-            elif self._playing and self._clip and key == self._clip_key:
-                return
-            elif self._preparing and key == self._prep_key:
-                return
-        if self._clip and key != self._clip_key:
-            self._clip = None
+        item.prep_state = state
+        item.prep_progress = progress
+        try:
+            index = self._items.index(item)
+        except ValueError:
+            return
+        self.queue.refresh_row(index)
+        self._refresh_overall_progress()
+
+    def _refresh_overall_progress(self) -> None:
+        """右下角是整批整理进度。每条视频的进度在左边自己的进度条上。"""
+        if not self._items:
+            self.progress.setValue(0)
+            return
+        total = 0
+        for item in self._items:
+            if item.prep_state == "ready":
+                total += 100
+            else:
+                total += max(0, min(100, int(item.prep_progress)))
+        self.progress.setValue(int(total / len(self._items)))
+
+    def _cached_clip(self, item: BatchItem) -> tuple | None:
+        found = self._clip_cache.get(item.path.casefold())
+        if not found:
+            return None
+        key, clip = found
+        if key != self._item_key(item):
+            return None
+        return clip
+
+    def _remember_clip(self, item: BatchItem, key: tuple, clip: tuple) -> None:
+        self._clip_cache[item.path.casefold()] = (key, clip)
+        self._mark_prep(item, "ready")
+
+    def _schedule_preview(self) -> None:
+        if self._applying_config:
+            return
+        self._update_frame_label()
+        self._refresh_config_banner()
+        if not self._video or self._current is None:
+            return
+        key = self._item_key(self._current)
+        if self._playing and self._clip and key == self._clip_key:
+            return
         if self._clip and key == self._clip_key:
             self._show_clip_frame(min(self.slider.value(), len(self._clip[2]) - 1))
-            self._auto_timer.stop()
             return
-        # 改参数只重画当前帧；自动整理只在导入、切换视频或重新勾选时触发，避免调参时反复重跑整段
         self._timer.start(160)
+
+    def _prep_targets_current(self) -> bool:
+        return bool(
+            self._preparing
+            and self._prep is not None
+            and self._current is not None
+            and self._same_path(self._prep.video_path, self._current.path)
+        )
+
+    def _resume_interrupted(self) -> None:
+        path = self._interrupted_path
+        self._interrupted_path = None
+        if path and self._auto_prep_enabled():
+            self._enqueue_prep([path], front=True)
+            return
+        self._pump_prep()
 
     def _auto_prep_enabled(self) -> bool:
         chk = getattr(self, "auto_prep_chk", None)
@@ -2031,63 +2367,150 @@ class MainWindow(QMainWindow):
         self._touch_profiles()
         if not on:
             self._auto_timer.stop()
+            self._resume_timer.stop()
+            self._interrupted_path = None
+            self._prep_queue.clear()
+            self._prep_forced = False
+            for item in self._items:
+                if item.prep_state in ("queued", "running"):
+                    self._mark_prep(item, "ready" if self._cached_clip(item) else "")
             if self._preparing and self._prep_auto:
                 self._cancel_prepare()
                 self._status("已关闭自动整理")
                 return
             if self._clip is not None:
-                # 回到手动模式：停下整段播放，改回单帧预览
                 self._set_playing(False)
                 self._clip = None
                 self._clip_key = None
                 if self._video:
                     self._timer.start(120)
-                self._status("已关闭自动整理：点「播放」才会按当前设置整理整段")
+                self._status("已关闭自动整理：点「播放」才会整理当前视频")
             return
-        if self._video and not self._playing:
-            self._schedule_auto_prepare(300)
-            self._status("已开启自动整理：导入或切换视频后按当前设置整理并直接播放")
+        self._enqueue_prep([item.path for item in self._items])
+        if self._current is not None and self._cached_clip(self._current) is not None:
+            self._reveal_current()
+        self._status("已开启自动整理：导入的视频会排队整理，切回来直接播放")
 
     def _schedule_auto_prepare(self, delay: int = 800) -> None:
-        """导入或改完参数后，等界面静下来再按当前设置整理整段动画。"""
+        """等一下再接着跑整理队列。队列是否真的启动由 _pump_prep 判断。"""
         if not self._auto_prep_enabled():
-            self._auto_timer.stop()
-            return
-        if not self._video or not self._indices:
-            self._auto_timer.stop()
-            return
-        if self._batch and self._batch.isRunning():
-            return
-        if self._clip and self._clip_key == self._settings_key():
             self._auto_timer.stop()
             return
         self._auto_timer.start(delay)
 
-    def _run_auto_prepare(self) -> None:
-        if not self._auto_prep_enabled():
+    def _enqueue_prep(self, paths: list[str], *, front: bool = False, forced: bool = False) -> None:
+        if forced:
+            self._prep_forced = True
+        if not self._auto_prep_enabled() and not self._prep_forced:
             return
-        if not self._video or not self._indices:
+        ordered = list(reversed(paths)) if front else paths
+        for path in ordered:
+            item = self._item_by_path(path)
+            if item is None:
+                continue
+            if self._cached_clip(item) is not None:
+                self._mark_prep(item, "ready")
+                continue
+            if (
+                self._prep is not None
+                and self._prep.isRunning()
+                and self._same_path(self._prep.video_path, item.path)
+                and self._prep.key == self._item_key(item)
+            ):
+                self._mark_prep(item, "running")
+                continue
+            self._prep_queue = [
+                queued for queued in self._prep_queue if not self._same_path(queued, item.path)
+            ]
+            if front:
+                self._prep_queue.insert(0, item.path)
+            else:
+                self._prep_queue.append(item.path)
+            self._mark_prep(item, "queued")
+        self._pump_prep()
+
+    def _pump_prep(self) -> None:
+        if not self._auto_prep_enabled() and not self._prep_forced:
             return
         if self._batch and self._batch.isRunning():
             return
-        if self._playing or self._preparing:
+        if self._preparing or (self._prep is not None and self._prep.isRunning()):
             return
         if download_state().active:
-            # 模型还在下载时先不抢线程，下载结束后 _poll_download 会再排一次
             return
-        if self._preview and self._preview.isRunning():
-            # 单帧预览还在跑，等它结束再整段整理，不然两处一起抠像会互相拖慢
+        if self._preview is not None and self._preview.isRunning():
             self._auto_timer.start(300)
             return
-        key = self._settings_key()
-        if self._clip and self._clip_key == key:
+        while self._prep_queue:
+            path = self._prep_queue.pop(0)
+            item = self._item_by_path(path)
+            if item is None:
+                continue
+            if self._cached_clip(item) is not None:
+                self._mark_prep(item, "ready")
+                continue
+            self._start_prepare_item(item, auto=True, steal=False)
             return
-        self._start_prepare(key, auto=True)
+        self._prep_forced = False
+
+    def _reveal_current(self) -> None:
+        """切到一条视频时：有结果就直接播，没有就排队，不把别的视频的整理停掉。"""
+        item = self._current
+        if item is None or self._video is None:
+            return
+        cached = self._cached_clip(item)
+        if cached is not None:
+            self._adopt_clip(cached, self._item_key(item), autoplay=self._auto_prep_enabled())
+            self._status(f"已加载 {item.name} · 直接播放已整理的 {len(cached[2])} 帧")
+            return
+        if self._prep_targets_current():
+            self.play_btn.setText("停止整理")
+            self.view_matte.set_placeholder("按当前设置整理中…")
+            self.view_pix.set_placeholder("按当前设置整理中…")
+            self._status(f"正在整理 {item.name}")
+            self._schedule_preview()
+            return
+        if self._auto_prep_enabled():
+            self._enqueue_prep([item.path], front=True)
+            self._show_waiting_placeholder(item)
+            if not self._prep_targets_current():
+                self.play_btn.setText("播放")
+            self._status(f"已加载 {item.name} · {self.view_pix._placeholder}")
+        else:
+            self.play_btn.setText("播放")
+            self._status(f"已加载 {item.name}")
+        self._schedule_preview()
+
+    def _show_waiting_placeholder(self, item: BatchItem) -> None:
+        ahead = 0
+        if (
+            self._preparing
+            and self._prep is not None
+            and not self._same_path(self._prep.video_path, item.path)
+        ):
+            ahead += 1
+        for path in self._prep_queue:
+            if self._same_path(path, item.path):
+                break
+            ahead += 1
+        text = "按当前设置整理中…" if ahead <= 0 else f"排队整理中，前面还有 {ahead} 个"
+        self.view_matte.set_placeholder(text)
+        self.view_pix.set_placeholder(text)
+
+    def _adopt_clip(self, clip: tuple, key: tuple, *, autoplay: bool) -> None:
+        self._clip = clip
+        self._clip_key = key
+        self._refresh_overall_progress()
+        self.slider.blockSignals(True)
+        self.slider.setValue(0)
+        self.slider.blockSignals(False)
+        self._show_clip_frame(0)
+        if autoplay:
+            self._set_playing(True)
+        elif not self._preparing:
+            self._set_playing(False)
 
     def _run_preview(self) -> None:
-        if self._preparing:
-            # 正在整段整理，单帧预览会和它抢同一个线程
-            return
         if self._batch and self._batch.isRunning():
             # 批量导出时不再跑单帧抠像，免得两处抢模型和内存
             return
@@ -2102,10 +2525,15 @@ class MainWindow(QMainWindow):
         orig = bgr[:, :, ::-1].copy()
         self.view_orig.set_image(orig)
         self.view_orig.set_crop_rect(self._crop if self.crop_chk.isChecked() else None)
-        if self._auto_timer.isActive():
-            # 马上就要整段自动整理，这一帧的抠像交给它，避免模型跑两遍
+        waiting = self._preparing or self._auto_timer.isActive()
+        if self._current is not None:
+            waiting = waiting or any(
+                self._same_path(path, self._current.path) for path in self._prep_queue
+            )
+        if waiting:
+            # 整段整理会自己抠每一帧，这里只留原片，避免同一模型跑两遍
             return
-        settings = self.collect_settings()
+        settings = self._settings_from_baked(self._current)
         self._preview_gen += 1
         gen = self._preview_gen
         layout = self._shared_layout()
@@ -2125,7 +2553,6 @@ class MainWindow(QMainWindow):
             text = f"正在下载 {spec.label.split('·')[0].strip()}（约 {spec.size_mb} MB）…"
             self._set_wait_text(text)
             self._status(text)
-            self.progress.setValue(0)
         elif self.view_matte._rgb is None:
             self._set_wait_text("AI 抠像中…")
         self._preview = PreviewWorker(gen, bgr, settings, orig, layout)
@@ -2149,7 +2576,7 @@ class MainWindow(QMainWindow):
         self._show_preview(orig, matted, pix)
 
     def _layout_key(self) -> tuple:
-        settings = self.collect_settings()
+        settings = self._settings_from_baked(self._current)
         return (
             self._video.path if self._video else "",
             tuple(self._indices),
@@ -2214,7 +2641,9 @@ class MainWindow(QMainWindow):
             self._layout_worker.cancel()
             self._retire_thread(self._layout_worker)
         self._status("正在计算全片共用的裁切框")
-        self._layout_worker = LayoutWorker(self._video.path, self.collect_settings(), key)
+        self._layout_worker = LayoutWorker(
+            self._video.path, self._settings_from_baked(self._current), key
+        )
         self._layout_worker.ready.connect(self._on_layout_ready)
         self._layout_worker.failed.connect(self._on_layout_failed)
         self._layout_worker.start()
@@ -2232,8 +2661,9 @@ class MainWindow(QMainWindow):
         self._status(message)
 
     def _on_preview_ready(self, gen: int, orig, matted, pix) -> None:  # noqa: ANN001
-        if gen != self._preview_gen:
-            self._timer.start(40)
+        if gen != self._preview_gen or self._preparing or (self._playing and self._clip):
+            if gen != self._preview_gen and not self._preparing and not self._playing:
+                self._timer.start(40)
             return
         worker = self.sender()
         if isinstance(worker, PreviewWorker):
@@ -2256,19 +2686,11 @@ class MainWindow(QMainWindow):
             return
         self._download_seq = state.seq
         self._status(state.message)
-        if state.total > 0:
-            self.progress.setValue(min(100, int(state.done * 100 / state.total)))
-        elif state.active:
-            self.progress.setValue(0)
-        if self._preview and self._preview.isRunning():
+        if self._preview and self._preview.isRunning() and not self._playing:
             self.view_matte.set_placeholder(state.message)
             self.view_pix.set_placeholder(state.message)
-        if state.active or not self._video or self._preparing or self._playing:
-            return
-        # 模型下载完（例如自动整理时被下载挡住）后接着整理
-        settings = self.collect_settings()
-        if settings.matte_mode == "chroma" or model_ready(settings.ai_model):
-            self._schedule_auto_prepare(400)
+        if not state.active:
+            self._pump_prep()
 
     def _show_preview(self, orig: np.ndarray, matted: np.ndarray, pix: np.ndarray) -> None:
         self.view_orig.set_image(orig)
@@ -2297,13 +2719,22 @@ class MainWindow(QMainWindow):
             return
 
         self._set_playing(False)
+        self._prep_queue.clear()
+        self._prep_forced = False
+        self._resume_timer.stop()
+        self._interrupted_path = None
+        if self._prep is not None:
+            running = self._item_by_path(self._prep.video_path)
+            if running is not None and running.prep_state == "running":
+                self._mark_prep(running, "")
         self._cancel_prepare(refresh=False)
         if self._layout_worker and self._layout_worker.isRunning():
             self._layout_worker.cancel()
         self._save_item_state()
 
-        settings = self.collect_settings()
+        settings = self._settings_from_baked(None)
         skip_done = self.queue.skip_done.isChecked()
+        note = " · 按上次整理的配置，与当前画面一致" if self._config_dirty() else ""
         jobs: list[BatchItem] = []
         for row in rows:
             item = self._items[row]
@@ -2327,10 +2758,10 @@ class MainWindow(QMainWindow):
             spec = model_spec(settings.ai_model)
             self._status(
                 f"开始批量导出 {len(jobs)} 个视频 · 首次使用会先下载 {spec.label.split('·')[0].strip()}"
-                f"（约 {spec.size_mb}MB）"
+                f"（约 {spec.size_mb}MB）{note}"
             )
         else:
-            self._status(f"开始批量导出 {len(jobs)} 个视频")
+            self._status(f"开始批量导出 {len(jobs)} 个视频{note}")
         self.queue.set_busy(True)
         self.queue.set_progress(0, f"准备导出 {len(jobs)} 个视频…")
         self._set_panel_enabled(False)
@@ -2384,7 +2815,9 @@ class MainWindow(QMainWindow):
             summary = BatchSummary(total=len(self._batch_rows))
         self.queue.set_progress(100 if summary.done or summary.skipped else 0, summary.text())
         self._status(f"批量导出结束 · {summary.text()}")
-        self._schedule_auto_prepare(600)
+        if self._auto_prep_enabled():
+            self._enqueue_prep([item.path for item in self._items])
+            self._schedule_auto_prepare(600)
         failed = [
             self._items[row]
             for row in self._batch_rows
@@ -2417,6 +2850,8 @@ class MainWindow(QMainWindow):
             self.play_btn,
             self.auto_prep_chk,
             self.loop_chk,
+            self.reprocess_btn,
+            self.restore_btn,
         ):
             widget.setEnabled(enabled)
         if enabled:
@@ -2428,52 +2863,95 @@ class MainWindow(QMainWindow):
             panel.setEnabled(enabled)
 
     def _on_progress(self, cur: int, total: int, msg: str) -> None:
+        if self.sender() is not self._prep or self._prep is None:
+            return
         total = max(total, 1)
-        self.progress.setValue(int(cur * 100 / total))
-        self._status(msg)
+        percent = int(cur * 100 / total)
+        item = self._item_by_path(self._prep.video_path)
+        if item is not None:
+            item.prep_progress = percent
+            if item.prep_state != "running":
+                item.prep_state = "running"
+            try:
+                self.queue.refresh_row(self._items.index(item))
+            except ValueError:
+                pass
+        self._refresh_overall_progress()
+        name = Path(self._prep.video_path).name
+        self._status(f"正在整理 {name} · {msg}")
 
     def _toggle_play(self) -> None:
-        if not self._video:
+        if not self._video or self._current is None:
             self._status("请先在队列里选一个视频")
             return
         if self._batch and self._batch.isRunning():
             self._status("批量导出进行中，请稍后再播放")
             return
-        if self._preparing:
-            auto = self._prep_auto
+        if self._prep_targets_current():
+            self._prep_queue = [
+                path for path in self._prep_queue if not self._same_path(path, self._current.path)
+            ]
+            self._mark_prep(self._current, "")
             self._cancel_prepare()
-            self._status("已停止自动整理" if auto else "已停止准备动画")
+            self._status("已停止整理")
             return
         if self._playing:
             self._set_playing(False)
             self._status("已暂停")
             return
-        key = self._settings_key()
+        cached = self._cached_clip(self._current)
+        if cached is not None:
+            self._adopt_clip(cached, self._item_key(self._current), autoplay=True)
+            self._status(f"播放中 · {len(cached[2])} 帧 · 统一画布")
+            return
+        key = self._item_key(self._current)
         if self._clip and self._clip_key == key:
             self._set_playing(True)
             self._status(f"播放中 · {len(self._clip[2])} 帧 · 统一画布")
             return
-        self._start_prepare(key)
+        self._start_prepare_item(self._current, auto=False, steal=True)
 
-    def _start_prepare(self, key: tuple, auto: bool = False) -> None:
-        if self._layout_worker and self._layout_worker.isRunning():
+    def _start_prepare_item(self, item: BatchItem, *, auto: bool, steal: bool) -> None:
+        key = self._item_key(item)
+        if self._prep is not None and self._prep.isRunning():
+            if self._same_path(self._prep.video_path, item.path) and self._prep.key == key:
+                self._mark_prep(item, "running")
+                return
+            if not steal:
+                return
+            other = self._prep.video_path
+            self._cancel_prepare(refresh=False)
+            if not self._same_path(other, item.path):
+                other_item = self._item_by_path(other)
+                if other_item is not None:
+                    self._prep_queue = [
+                        path for path in self._prep_queue if not self._same_path(path, other)
+                    ]
+                    self._prep_queue.insert(0, other_item.path)
+                    self._mark_prep(other_item, "queued")
+        self._prep_queue = [
+            path for path in self._prep_queue if not self._same_path(path, item.path)
+        ]
+        if item is self._current and self._layout_worker and self._layout_worker.isRunning():
             self._layout_worker.cancel()
         self._auto_timer.stop()
         self._preparing = True
         self._prep_auto = auto
         self._prep_key = key
-        self.play_btn.setText("停止整理" if auto else "停止")
-        self.progress.setValue(0)
-        settings = self.collect_settings()
-        prefix = "自动整理" if auto else "准备动画"
+        self._mark_prep(item, "running")
+        if item is self._current and not self._playing:
+            self.play_btn.setText("停止整理")
+            self.view_matte.set_placeholder("按当前设置整理中…")
+            self.view_pix.set_placeholder("按当前设置整理中…")
+        settings = self._settings_for_item(item)
         if settings.matte_mode == "ai" and not model_ready(settings.ai_model):
             spec = model_spec(settings.ai_model)
-            self._status(f"正在下载 {spec.label}（约 {spec.size_mb}MB），完成后{prefix}")
-        elif auto:
-            self._status("正在按当前设置自动整理全部抽帧，整理完直接播放")
+            self._status(f"正在下载 {spec.label}（约 {spec.size_mb}MB），完成后整理 {item.name}")
+        elif item is self._current:
+            self._status(f"正在整理 {item.name}，完成后直接播放")
         else:
-            self._status("正在按统一画布准备全部抽帧，准备好后自动播放")
-        self._prep = PlaybackWorker(self._video.path, settings)  # type: ignore[union-attr]
+            self._status(f"正在整理 {item.name}")
+        self._prep = PlaybackWorker(item.path, settings, key)
         self._prep.progressed.connect(self._on_progress)
         self._prep.ready.connect(self._on_clip_ready)
         self._prep.failed.connect(self._on_clip_failed)
@@ -2509,59 +2987,80 @@ class MainWindow(QMainWindow):
                 self._timer.start(200)
 
     def _on_clip_ready(self, clip: object) -> None:
-        if self.sender() is not self._prep:
+        worker = self.sender()
+        if worker is not self._prep or not isinstance(worker, PlaybackWorker):
             return
         auto = self._prep_auto
+        path = worker.video_path
+        key = worker.key
         self._preparing = False
         self._prep_auto = False
-        self._release_prep(self._prep)
-        if self._prep_key != self._settings_key():
-            self.play_btn.setText("播放")
-            self._schedule_auto_prepare()
-            return
-        if not isinstance(clip, tuple) or len(clip) != 3 or not clip[2]:
-            self.play_btn.setText("播放")
-            self._status("没有可播放的帧")
-            return
-        self._clip = clip
-        self._clip_key = self._prep_key
-        self.progress.setValue(0)
-        self.slider.blockSignals(True)
-        self.slider.setValue(0)
-        self.slider.blockSignals(False)
-        self._show_clip_frame(0)
-        self._set_playing(True)
-        prefix = "自动整理完成" if auto else "播放中"
-        self._status(f"{prefix} · {len(clip[2])} 帧 · 统一画布")
+        self._prep_key = None
+        self._release_prep(worker)
+        item = self._item_by_path(path)
+        usable = (
+            item is not None
+            and key == self._item_key(item)
+            and isinstance(clip, tuple)
+            and len(clip) == 3
+            and bool(clip[2])
+        )
+        if usable and item is not None and isinstance(clip, tuple):
+            self._remember_clip(item, key, clip)
+            if self._current is item:
+                self._adopt_clip(clip, key, autoplay=True)
+                prefix = "自动整理完成" if auto else "播放中"
+                self._status(f"{prefix} · {item.name} · {len(clip[2])} 帧")
+            else:
+                self._status(f"{item.name} 已整理完 · {len(clip[2])} 帧，点它可直接播放")
+        else:
+            if item is not None and item.prep_state == "running":
+                self._mark_prep(item, "")
+            if self._current is item:
+                self.play_btn.setText("播放")
+                self._status("没有可播放的帧")
+            elif item is not None and self._auto_prep_enabled():
+                self._interrupted_path = item.path
+                self._resume_timer.start(900)
+        self._pump_prep()
 
     def _on_clip_failed(self, message: str) -> None:
-        if self.sender() is not self._prep:
+        worker = self.sender()
+        if worker is not self._prep:
             return
         auto = self._prep_auto
+        path = worker.video_path if isinstance(worker, PlaybackWorker) else ""
         self._preparing = False
         self._prep_auto = False
-        self._release_prep(self._prep)
-        self.play_btn.setText("播放")
-        self._status(message)
-        if auto:
-            # 自动整理失败不弹窗打断，只留在状态栏和画面上
+        self._prep_key = None
+        self._release_prep(worker if isinstance(worker, QThread) else None)
+        item = self._item_by_path(path) if path else None
+        if item is not None:
+            self._mark_prep(item, "")
+        if self._current is not None and item is self._current:
+            self.play_btn.setText("播放")
+            self._status(message)
             self.view_pix.set_placeholder(message)
             self._set_wait_text(message)
-            return
-        QMessageBox.critical(self, "无法播放", message)
+            if not auto:
+                QMessageBox.critical(self, "无法播放", message)
+        else:
+            name = item.name if item is not None else path
+            self._status(f"{name} 整理失败：{message}")
+        self._pump_prep()
 
     def _set_playing(self, on: bool) -> None:
         self._playing = on
         if on:
-            fps = max(1.0, float(self.fps.value()))
+            fps = self._active_fps()
             self._play_timer.start(max(15, int(1000 / fps)))
             self.play_btn.setText("暂停")
             self.view_pix.set_title("序列帧播放")
         else:
             self._play_timer.stop()
-            if not self._preparing:
-                self.play_btn.setText("播放")
-            self.view_pix.set_title("像素化（最近邻放大预览）")
+            self.play_btn.setText("停止整理" if self._prep_targets_current() else "播放")
+            if not self._prep_targets_current():
+                self.view_pix.set_title("像素化（最近邻放大预览）")
 
     def _play_tick(self) -> None:
         if not self._clip:
@@ -2611,6 +3110,7 @@ class MainWindow(QMainWindow):
             pass
         self._set_playing(False)
         self._auto_timer.stop()
+        self._resume_timer.stop()
         if self._layout_worker and self._layout_worker.isRunning():
             self._layout_worker.cancel()
             self._layout_worker.wait(2000)
